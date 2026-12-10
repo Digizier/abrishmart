@@ -5,7 +5,7 @@ import Image from "next/image";
 import Link from "next/link";
 import { Flame, ArrowRight, Sparkles } from "lucide-react";
 import { Product, Category, Banner } from "@/lib/types";
-import { getProducts, getCategories, getBanners } from "@/lib/db";
+import { getProducts, getCategories, getBanners, getHomepageShelves, getCategoryProductCounts } from "@/lib/db";
 import { useCart } from "@/context/CartContext";
 import BannersHubSlider from "@/components/BannersHubSlider";
 import TopCategoriesMarquee from "@/components/TopCategoriesMarquee";
@@ -20,44 +20,44 @@ export default function HomePage() {
   const [categories, setCategories] = useState<Category[]>([]);
   const [flashDeals, setFlashDeals] = useState<Product[]>([]);
   const [categoryProducts, setCategoryProducts] = useState<Record<string, Product[]>>({});
+  const [categoryCounts, setCategoryCounts] = useState<Record<string, number>>({});
   const [loading, setLoading] = useState(true);
 
   useEffect(() => {
     async function loadHomeData(isInitial = false) {
       if (isInitial) setLoading(true);
       try {
-        // Ultra-optimized batch fetch: 1 single products query groups all 12 categories in-memory.
-        // Zero extra HTTP requests, never hits Supabase or Cloudflare limits!
-        const [fetchedBanners, fetchedCategories, dealsRes, allProdsRes] = await Promise.all([
+        // 6,000+ scalable fetch: loads banners, categories, 12 flash deals, counts, and per-category shelves (max 12 each)
+        const [fetchedBanners, fetchedCategories, dealsRes, countsRes] = await Promise.all([
           getBanners(),
           getCategories(),
-          getProducts({ flashDeals: true, limit: 12 }), // 2 rows of 6 products on desktop
-          getProducts({ limit: 500 }), // In 1 single query, fetch all catalog products to group in-memory
+          getProducts({ flashDeals: true, limit: 12, countMode: "none" }),
+          getCategoryProductCounts(),
         ]);
+
+        const grouped = await getHomepageShelves(fetchedCategories, 12);
 
         setBanners(fetchedBanners);
         setCategories(fetchedCategories);
+        setCategoryProducts(grouped);
+
+        const countsMap: Record<string, number> = {};
+        Object.entries(countsRes.byCategory).forEach(([slug, c]) => {
+          countsMap[slug] = c.active_count;
+        });
+        setCategoryCounts(countsMap);
 
         // Ensure 12 Flash Deal items (2 full rows of 6 on desktop)
         let deals = dealsRes.products || [];
         if (deals.length < 12) {
           const existingIds = new Set(deals.map((p) => p.id));
-          const fallback = (allProdsRes.products || [])
+          const allShelfItems = Object.values(grouped).flat();
+          const fallback = allShelfItems
             .filter((p) => !existingIds.has(p.id))
             .slice(0, 12 - deals.length);
           deals = [...deals, ...fallback];
         }
         setFlashDeals(deals.slice(0, 12));
-
-        // Group catalog products by category_slug in memory
-        const grouped: Record<string, Product[]> = {};
-        (allProdsRes.products || []).forEach((p) => {
-          const slug = p.category_slug;
-          if (!slug) return;
-          if (!grouped[slug]) grouped[slug] = [];
-          grouped[slug].push(p);
-        });
-        setCategoryProducts(grouped);
       } catch (err) {
         console.error("Home data fetch error:", err);
       } finally {
@@ -173,7 +173,7 @@ export default function HomePage() {
                           {cat.name}
                         </h2>
                         <span className="text-[10px] sm:text-[11px] font-extrabold text-brand-pink bg-brand-softPink/70 px-2 py-0.5 rounded-full">
-                          {(categoryProducts[cat.slug] || []).length} Items
+                          {categoryCounts[cat.slug] ?? (categoryProducts[cat.slug] || []).length} Items
                         </span>
                       </div>
                       {cat.subcategories && cat.subcategories.length > 0 && (

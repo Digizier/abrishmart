@@ -941,6 +941,8 @@ function getStoredProducts(): Product[] {
 function setStoredProducts(prods: Product[]) {
   if (typeof window !== "undefined") {
     try {
+      // Guard against blowing browser ~5MB localStorage quota on 1,000+ product catalogs
+      if (prods.length > 200) return;
       localStorage.setItem("abm_stored_products", JSON.stringify(prods));
     } catch {}
   }
@@ -992,35 +994,58 @@ export function setStoredOrders(ords: Order[]) {
 }
 
 // ==========================================
-// PRODUCTS DATA LAYER
+// PRODUCTS DATA LAYER (6,000+ OPTIMIZED)
 // ==========================================
+export const PRODUCT_CARD_COLUMNS =
+  "id, title, slug, price, original_price, wholesale_price, stock, thumbnail_url, category_slug, subcategory_slug, child_subcategory_slug, is_active, is_featured, is_flash_deal, rating, reviews_count, sku, hhc_product_id, hhc_store_id, created_at";
+
+export const PRODUCT_DETAIL_COLUMNS =
+  `${PRODUCT_CARD_COLUMNS}, description, gallery_urls, variations`;
+
+function normalizeCardProduct(raw: any): Product {
+  return {
+    ...raw,
+    description: raw.description || "",
+    gallery_urls: Array.isArray(raw.gallery_urls) ? raw.gallery_urls : [],
+    variations: raw.variations || {},
+  } as Product;
+}
+
 export async function getProducts(options?: {
   category?: string;
   subcategory?: string;
+  childSubcategory?: string;
   search?: string;
   limit?: number;
   offset?: number;
   featured?: boolean;
   flashDeals?: boolean;
   includeInactive?: boolean;
-}): Promise<{ products: Product[]; total: number }> {
+  statusFilter?: string;
+  sortBy?: "latest" | "price_low" | "price_high";
+  countMode?: "exact" | "planned" | "none";
+  includeDetails?: boolean;
+}): Promise<{ products: Product[]; total: number; error?: string }> {
   try {
+    const selectCols = options?.includeDetails ? PRODUCT_DETAIL_COLUMNS : PRODUCT_CARD_COLUMNS;
+    const countOpt = options?.countMode === "none" ? undefined : { count: (options?.countMode || "exact") as "exact" | "planned" };
+
     let query = supabase
       .from("products")
-      .select(
-        "id, title, slug, description, price, original_price, wholesale_price, stock, thumbnail_url, gallery_urls, category_slug, subcategory_slug, child_subcategory_slug, is_active, is_featured, is_flash_deal, rating, reviews_count, variations, sku, hhc_product_id, hhc_store_id, created_at",
-        { count: "exact" }
-      );
+      .select(selectCols, countOpt);
 
     if (!options?.includeInactive) {
       query = query.eq("is_active", true);
     }
 
-    if (options?.category) {
+    if (options?.category && options.category !== "all") {
       query = query.eq("category_slug", options.category);
     }
-    if (options?.subcategory) {
+    if (options?.subcategory && options.subcategory !== "all") {
       query = query.eq("subcategory_slug", options.subcategory);
+    }
+    if (options?.childSubcategory && options.childSubcategory !== "all") {
+      query = query.eq("child_subcategory_slug", options.childSubcategory);
     }
     if (options?.featured) {
       query = query.eq("is_featured", true);
@@ -1028,25 +1053,67 @@ export async function getProducts(options?: {
     if (options?.flashDeals) {
       query = query.eq("is_flash_deal", true);
     }
-    if (options?.search) {
-      query = query.ilike("title", `%${options.search}%`);
+
+    if (options?.statusFilter && options.statusFilter !== "all") {
+      switch (options.statusFilter) {
+        case "active":
+          query = query.eq("is_active", true);
+          break;
+        case "inactive":
+          query = query.eq("is_active", false);
+          break;
+        case "flash":
+          query = query.eq("is_flash_deal", true);
+          break;
+        case "featured":
+          query = query.eq("is_featured", true);
+          break;
+        case "lowstock":
+          query = query.lt("stock", 10);
+          break;
+        case "city_karachi":
+          query = query.or("hhc_store_id.in.(158306,157991,125415),title.ilike.%karachi%");
+          break;
+        case "city_lahore":
+          query = query.or("hhc_store_id.eq.158999,title.ilike.%lahore%");
+          break;
+        case "city_faisalabad":
+          query = query.or("hhc_store_id.in.(158554,158628),title.ilike.%faisalabad%");
+          break;
+      }
     }
 
-    const limit = options?.limit || 8;
+    if (options?.search && options.search.trim()) {
+      const cleanQ = options.search.trim().replace(/[(),]/g, " ");
+      query = query.or(`title.ilike.%${cleanQ}%,sku.ilike.%${cleanQ}%`);
+    }
+
+    const limit = options?.limit || 12;
     const from = options?.offset || 0;
     const to = from + limit - 1;
 
-    query = query.order("created_at", { ascending: false }).range(from, to);
+    if (options?.sortBy === "price_low") {
+      query = query.order("price", { ascending: true }).order("created_at", { ascending: false });
+    } else if (options?.sortBy === "price_high") {
+      query = query.order("price", { ascending: false }).order("created_at", { ascending: false });
+    } else {
+      query = query.order("created_at", { ascending: false });
+    }
+
+    query = query.range(from, to);
 
     const { data, count, error } = await query;
 
-    if (!error && data && data.length > 0) {
-      const prods = data as Product[];
-      setStoredProducts(prods);
+    if (!error && Array.isArray(data)) {
+      const prods = data.map(normalizeCardProduct);
       return {
         products: prods,
         total: count ?? prods.length,
       };
+    }
+
+    if (error) {
+      console.warn("Supabase getProducts error:", error.message);
     }
 
     // Fallback only if database unreachable
@@ -1054,10 +1121,10 @@ export async function getProducts(options?: {
     if (!options?.includeInactive) {
       filtered = filtered.filter((p) => p.is_active);
     }
-    if (options?.category) {
+    if (options?.category && options.category !== "all") {
       filtered = filtered.filter((p) => p.category_slug === options.category);
     }
-    if (options?.subcategory) {
+    if (options?.subcategory && options.subcategory !== "all") {
       filtered = filtered.filter((p) => p.subcategory_slug === options.subcategory);
     }
     if (options?.search) {
@@ -1065,6 +1132,7 @@ export async function getProducts(options?: {
       filtered = filtered.filter(
         (p) =>
           p.title.toLowerCase().includes(q) ||
+          (p.sku && p.sku.toLowerCase().includes(q)) ||
           p.category_slug.toLowerCase().includes(q)
       );
     }
@@ -1074,14 +1142,212 @@ export async function getProducts(options?: {
     if (options?.featured) {
       filtered = filtered.filter((p) => p.is_featured);
     }
+    if (options?.sortBy === "price_low") {
+      filtered = [...filtered].sort((a, b) => a.price - b.price);
+    } else if (options?.sortBy === "price_high") {
+      filtered = [...filtered].sort((a, b) => b.price - a.price);
+    }
     return {
       products: filtered.slice(from, from + limit),
       total: filtered.length,
+      error: error?.message,
     };
-  } catch {
+  } catch (err: unknown) {
     const list = getStoredProducts().filter((p) => p.is_active);
-    return { products: list.slice(0, options?.limit || 8), total: list.length };
+    return {
+      products: list.slice(0, options?.limit || 12),
+      total: list.length,
+      error: err instanceof Error ? err.message : "Database unreachable",
+    };
   }
+}
+
+export interface CategoryProductCount {
+  category_slug: string;
+  total_count: number;
+  active_count: number;
+  featured_count: number;
+  flash_count: number;
+  low_stock_count: number;
+}
+
+/**
+ * Fetches exact per-category counts across 6,000+ products without downloading full product rows.
+ */
+export async function getCategoryProductCounts(): Promise<{
+  byCategory: Record<string, CategoryProductCount>;
+  totals: { total: number; active: number; inactive: number; featured: number; flash: number; lowStock: number };
+}> {
+  const byCategory: Record<string, CategoryProductCount> = {};
+  const totals = { total: 0, active: 0, inactive: 0, featured: 0, flash: 0, lowStock: 0 };
+
+  try {
+    const { data, error } = await supabase.rpc("get_category_counts");
+    if (!error && Array.isArray(data)) {
+      for (const row of data as any[]) {
+        const c: CategoryProductCount = {
+          category_slug: row.category_slug,
+          total_count: Number(row.total_count) || 0,
+          active_count: Number(row.active_count) || 0,
+          featured_count: Number(row.featured_count) || 0,
+          flash_count: Number(row.flash_count) || 0,
+          low_stock_count: Number(row.low_stock_count) || 0,
+        };
+        byCategory[c.category_slug] = c;
+        totals.total += c.total_count;
+        totals.active += c.active_count;
+        totals.inactive += Math.max(0, c.total_count - c.active_count);
+        totals.featured += c.featured_count;
+        totals.flash += c.flash_count;
+        totals.lowStock += c.low_stock_count;
+      }
+      return { byCategory, totals };
+    }
+  } catch {}
+
+  // Graceful fallback before RPC is installed: page minimal 50-byte metadata rows
+  try {
+    let from = 0;
+    while (true) {
+      const { data, error } = await supabase
+        .from("products")
+        .select("category_slug, is_active, is_featured, is_flash_deal, stock")
+        .range(from, from + 999);
+      if (error || !Array.isArray(data) || data.length === 0) break;
+      for (const row of data as any[]) {
+        const slug = row.category_slug || "uncategorized";
+        if (!byCategory[slug]) {
+          byCategory[slug] = {
+            category_slug: slug,
+            total_count: 0,
+            active_count: 0,
+            featured_count: 0,
+            flash_count: 0,
+            low_stock_count: 0,
+          };
+        }
+        const entry = byCategory[slug];
+        entry.total_count++;
+        totals.total++;
+        if (row.is_active) {
+          entry.active_count++;
+          totals.active++;
+        } else {
+          totals.inactive++;
+        }
+        if (row.is_featured) {
+          entry.featured_count++;
+          totals.featured++;
+        }
+        if (row.is_flash_deal) {
+          entry.flash_count++;
+          totals.flash++;
+        }
+        if ((row.stock ?? 0) < 10) {
+          entry.low_stock_count++;
+          totals.lowStock++;
+        }
+      }
+      if (data.length < 1000) break;
+      from += 1000;
+    }
+  } catch {}
+
+  return { byCategory, totals };
+}
+
+/**
+ * Loads up to `perCategoryLimit` active products per main category without capping at 500 total rows.
+ */
+export async function getHomepageShelves(
+  categories: Category[],
+  perCategoryLimit: number = 12
+): Promise<Record<string, Product[]>> {
+  const grouped: Record<string, Product[]> = {};
+
+  try {
+    const { data, error } = await supabase.rpc("get_homepage_shelves", {
+      per_category_limit: perCategoryLimit,
+    });
+    if (!error && Array.isArray(data)) {
+      for (const raw of data) {
+        const prod = normalizeCardProduct(raw);
+        if (!prod.category_slug) continue;
+        if (!grouped[prod.category_slug]) grouped[prod.category_slug] = [];
+        grouped[prod.category_slug].push(prod);
+      }
+      return grouped;
+    }
+  } catch {}
+
+  // Fallback before RPC is applied: fetch top N per main category in parallel using index
+  const mainCats = categories.filter((c) => !c.parent_slug || c.parent_slug === "");
+  try {
+    await Promise.all(
+      mainCats.map(async (cat) => {
+        const res = await getProducts({
+          category: cat.slug,
+          limit: perCategoryLimit,
+          countMode: "none",
+        });
+        if (res.products.length > 0) {
+          grouped[cat.slug] = res.products;
+        }
+      })
+    );
+    return grouped;
+  } catch {
+    return grouped;
+  }
+}
+
+/**
+ * Fetches lightweight index of all imported products (id, slug, sku, hhc_product_id, title)
+ * so HHC Importer & Order Forwarding work across 6,000+ products without downloading descriptions.
+ */
+export async function getExistingHhcProductIndex(): Promise<{
+  hhcIds: Set<number>;
+  skus: Set<string>;
+  titles: Set<string>;
+  byId: Map<string, { id: string; slug: string; sku?: string; hhc_product_id?: number; hhc_store_id?: number; wholesale_price?: number; title: string }>;
+}> {
+  const hhcIds = new Set<number>();
+  const skus = new Set<string>();
+  const titles = new Set<string>();
+  const byId = new Map<string, { id: string; slug: string; sku?: string; hhc_product_id?: number; hhc_store_id?: number; wholesale_price?: number; title: string }>();
+
+  try {
+    let from = 0;
+    while (true) {
+      const { data, error } = await supabase
+        .from("products")
+        .select("id, slug, sku, hhc_product_id, hhc_store_id, wholesale_price, title")
+        .range(from, from + 999);
+      if (error || !Array.isArray(data) || data.length === 0) break;
+      for (const row of data as any[]) {
+        if (row.hhc_product_id) hhcIds.add(Number(row.hhc_product_id));
+        if (row.sku) skus.add(String(row.sku).trim());
+        if (row.title) titles.add(String(row.title).toLowerCase().trim());
+        byId.set(String(row.id), row);
+      }
+      if (data.length < 1000) break;
+      from += 1000;
+    }
+  } catch {}
+
+  return { hhcIds, skus, titles, byId };
+}
+
+export async function getProductById(id: string | number): Promise<Product | null> {
+  try {
+    const { data, error } = await supabase
+      .from("products")
+      .select(PRODUCT_DETAIL_COLUMNS)
+      .eq("id", String(id))
+      .maybeSingle();
+    if (!error && data) return normalizeCardProduct(data);
+  } catch {}
+  return getStoredProducts().find((p) => String(p.id) === String(id)) || null;
 }
 
 export async function getProductBySlug(slug: string): Promise<Product | null> {
@@ -1091,14 +1357,12 @@ export async function getProductBySlug(slug: string): Promise<Product | null> {
   try {
     const { data, error } = await supabase
       .from("products")
-      .select(
-        "id, title, slug, description, price, original_price, wholesale_price, stock, thumbnail_url, gallery_urls, category_slug, subcategory_slug, child_subcategory_slug, is_active, is_featured, is_flash_deal, rating, reviews_count, variations, sku, hhc_product_id, hhc_store_id, created_at"
-      )
+      .select(PRODUCT_DETAIL_COLUMNS)
       .eq("slug", cleanSlug)
       .maybeSingle();
 
     if (!error && data) {
-      return data as Product;
+      return normalizeCardProduct(data);
     }
 
     const prods = getStoredProducts();
@@ -1415,18 +1679,17 @@ export async function adminSaveBanner(banner: Partial<Banner>): Promise<{ succes
     setStoredBanners(banners);
 
     // Sync to Supabase directly
-    try {
-      await supabase.from("banners").upsert([
-        {
-          id: String(cleanBanner.id),
-          title: cleanBanner.title,
-          image_url: cleanBanner.image_url,
-          link_url: cleanBanner.link_url,
-          is_active: cleanBanner.is_active,
-          sort_order: cleanBanner.sort_order,
-        },
-      ]);
-    } catch {}
+    const { error } = await supabase.from("banners").upsert([
+      {
+        id: String(cleanBanner.id),
+        title: cleanBanner.title,
+        image_url: cleanBanner.image_url,
+        link_url: cleanBanner.link_url,
+        is_active: cleanBanner.is_active,
+        sort_order: cleanBanner.sort_order,
+      },
+    ]);
+    if (error) return { success: false, error: error.message };
 
     if (typeof window !== "undefined") {
       window.dispatchEvent(new CustomEvent("kb_banners_updated", { detail: banners }));
@@ -1447,9 +1710,8 @@ export async function adminDeleteBanner(id: string | number): Promise<{ success:
     const banners = getStoredBanners().filter((b) => String(b.id) !== targetId);
     setStoredBanners(banners);
 
-    try {
-      await supabase.from("banners").delete().eq("id", targetId);
-    } catch {}
+    const { error } = await supabase.from("banners").delete().eq("id", targetId);
+    if (error) return { success: false, error: error.message };
 
     if (typeof window !== "undefined") {
       window.dispatchEvent(new CustomEvent("kb_banners_updated", { detail: banners }));
@@ -1561,9 +1823,8 @@ export async function adminSaveCoupon(coupon: Partial<Coupon>): Promise<{ succes
     }
     setStoredCoupons(coupons);
 
-    try {
-      await supabase.from("coupons").upsert([cleanCoupon]);
-    } catch {}
+    const { error } = await supabase.from("coupons").upsert([cleanCoupon]);
+    if (error) return { success: false, error: error.message };
 
     return { success: true, coupon: cleanCoupon };
   } catch (err: unknown) {
@@ -1577,9 +1838,8 @@ export async function adminDeleteCoupon(id: string | number): Promise<{ success:
     const coupons = getStoredCoupons().filter((c) => String(c.id) !== String(id));
     setStoredCoupons(coupons);
 
-    try {
-      await supabase.from("coupons").delete().eq("id", id);
-    } catch {}
+    const { error } = await supabase.from("coupons").delete().eq("id", id);
+    if (error) return { success: false, error: error.message };
 
     return { success: true };
   } catch (err: unknown) {
@@ -1634,54 +1894,54 @@ export async function validateCoupon(
 }
 
 // ==========================================
-// ADMIN MUTATION ROUTINES (HYBRID DUAL-TIER)
+// ADMIN MUTATION ROUTINES (DIRECT SUPABASE SYNC + REAL ERROR CHECKING)
 // ==========================================
+function buildProductDbRow(product: Partial<Product>) {
+  const hhcProductId =
+    product.hhc_product_id ||
+    (product.sku && /hhc/i.test(product.sku)
+      ? parseInt(product.sku.replace(/\D/g, ""), 10) || undefined
+      : undefined);
+
+  return {
+    id: String(product.id || (hhcProductId ? `PROD-${hhcProductId}` : `PROD-${Date.now()}-${Math.floor(Math.random() * 1000)}`)),
+    title: product.title || "Untitled Product",
+    slug: product.slug || `prod-${Date.now()}`,
+    description: product.description || "",
+    price: Number(product.price) || 0,
+    original_price: product.original_price ? Number(product.original_price) : null,
+    wholesale_price: product.wholesale_price ? Number(product.wholesale_price) : null,
+    stock: Number(product.stock ?? 0),
+    thumbnail_url: product.thumbnail_url || "/images/banners/hero-banner.png",
+    gallery_urls: Array.isArray(product.gallery_urls) ? product.gallery_urls : [],
+    category_slug: product.category_slug || "kitchen",
+    subcategory_slug: product.subcategory_slug || null,
+    child_subcategory_slug: product.child_subcategory_slug || null,
+    is_active: product.is_active ?? true,
+    is_featured: product.is_featured ?? false,
+    is_flash_deal: product.is_flash_deal ?? false,
+    rating: Number(product.rating || 4.8),
+    reviews_count: Number(product.reviews_count || 12),
+    variations: product.variations || {},
+    sku: product.sku || "",
+    hhc_product_id: hhcProductId ?? null,
+    hhc_store_id: product.hhc_store_id ?? null,
+    created_at: product.created_at || new Date().toISOString(),
+    updated_at: new Date().toISOString(),
+  };
+}
+
 export async function adminSaveProduct(product: Partial<Product>): Promise<{ success: boolean; error?: string }> {
   try {
-    const cleanPayload: Product = {
-      id: product.id || `PROD-${Date.now()}`,
-      title: product.title || "Untitled Product",
-      slug: product.slug || `prod-${Date.now()}`,
-      description: product.description || "",
-      price: product.price || 0,
-      original_price: product.original_price,
-      wholesale_price: product.wholesale_price,
-      stock: product.stock || 0,
-      thumbnail_url: product.thumbnail_url || "/images/banners/hero-banner.png",
-      gallery_urls: product.gallery_urls || [],
-      category_slug: product.category_slug || "general",
-      subcategory_slug: product.subcategory_slug || undefined,
-      child_subcategory_slug: product.child_subcategory_slug || undefined,
-      is_active: product.is_active ?? true,
-      is_featured: product.is_featured ?? false,
-      is_flash_deal: product.is_flash_deal ?? false,
-      rating: product.rating || 4.8,
-      reviews_count: product.reviews_count || 12,
-      variations: product.variations || {},
-      sku: product.sku || "",
-      hhc_product_id:
-        product.hhc_product_id ||
-        (product.sku && /hhc/i.test(product.sku)
-          ? parseInt(product.sku.replace(/\D/g, ""), 10) || undefined
-          : undefined),
-      hhc_store_id: product.hhc_store_id,
-      created_at: product.created_at || new Date().toISOString(),
-    };
+    const dbRow = buildProductDbRow(product);
 
-    // 1. Update local cache immediately
-    const prods = getStoredProducts();
-    const existingIndex = prods.findIndex((p) => String(p.id) === String(cleanPayload.id) || p.slug === cleanPayload.slug);
-    if (existingIndex >= 0) {
-      prods[existingIndex] = { ...prods[existingIndex], ...cleanPayload };
-    } else {
-      prods.unshift(cleanPayload);
+    const { error } = await supabase
+      .from("products")
+      .upsert(dbRow, { onConflict: "slug" });
+
+    if (error) {
+      return { success: false, error: error.message };
     }
-    setStoredProducts(prods);
-
-    // 2. Try remote database sync
-    try {
-      await supabase.from("products").upsert(cleanPayload, { onConflict: "slug" });
-    } catch {}
 
     if (typeof window !== "undefined") {
       window.dispatchEvent(new CustomEvent("kb_products_updated"));
@@ -1693,17 +1953,112 @@ export async function adminSaveProduct(product: Partial<Product>): Promise<{ suc
   }
 }
 
+/**
+ * Chunked batch product upsert (50 items per request) for fast, reliable 100-6,000+ imports.
+ */
+export async function adminBatchSaveProducts(
+  products: Partial<Product>[],
+  onProgress?: (done: number, total: number) => void
+): Promise<{ success: boolean; imported: number; failed: number; errors: string[] }> {
+  if (!products.length) return { success: true, imported: 0, failed: 0, errors: [] };
+
+  const chunkSize = 50;
+  let imported = 0;
+  let failed = 0;
+  const errors: string[] = [];
+
+  for (let i = 0; i < products.length; i += chunkSize) {
+    const slice = products.slice(i, i + chunkSize).map(buildProductDbRow);
+    // Deduplicate slugs inside the same chunk to prevent Postgres ON CONFLICT "cannot affect row a second time"
+    const seenSlugs = new Set<string>();
+    const dedupedChunk = slice.filter((row) => {
+      if (seenSlugs.has(row.slug)) return false;
+      seenSlugs.add(row.slug);
+      return true;
+    });
+
+    const { error } = await supabase
+      .from("products")
+      .upsert(dedupedChunk, { onConflict: "slug" });
+
+    if (!error) {
+      imported += dedupedChunk.length;
+    } else {
+      // Fallback row-by-row inside failed chunk so one bad row doesn't fail the whole batch
+      for (const row of dedupedChunk) {
+        const { error: rowErr } = await supabase
+          .from("products")
+          .upsert(row, { onConflict: "slug" });
+        if (!rowErr) {
+          imported++;
+        } else {
+          failed++;
+          if (errors.length < 10) errors.push(`${row.title.slice(0, 30)}: ${rowErr.message}`);
+        }
+      }
+    }
+
+    if (onProgress) {
+      onProgress(Math.min(i + slice.length, products.length), products.length);
+    }
+  }
+
+  if (imported > 0 && typeof window !== "undefined") {
+    window.dispatchEvent(new CustomEvent("kb_products_updated"));
+  }
+
+  return {
+    success: imported > 0 || failed === 0,
+    imported,
+    failed,
+    errors,
+  };
+}
+
+export async function adminUpdateProductsStockAndCost(
+  updates: Array<{ id: string | number; stock: number; wholesale_price?: number }>
+): Promise<{ updated: number; failed: number }> {
+  let updated = 0;
+  let failed = 0;
+  const batchSize = 20;
+
+  for (let i = 0; i < updates.length; i += batchSize) {
+    const batch = updates.slice(i, i + batchSize);
+    await Promise.all(
+      batch.map(async (u) => {
+        const patch: Record<string, any> = {
+          stock: u.stock,
+          updated_at: new Date().toISOString(),
+        };
+        if (u.wholesale_price !== undefined && u.wholesale_price > 0) {
+          patch.wholesale_price = u.wholesale_price;
+        }
+        const { error } = await supabase
+          .from("products")
+          .update(patch)
+          .eq("id", String(u.id));
+        if (error) failed++;
+        else updated++;
+      })
+    );
+  }
+
+  if (updated > 0 && typeof window !== "undefined") {
+    window.dispatchEvent(new CustomEvent("kb_products_updated"));
+  }
+  return { updated, failed };
+}
+
 export async function adminDeleteProduct(id: string | number): Promise<{ success: boolean; error?: string }> {
   try {
     const target = String(id);
     addToDeletedSet("abm_deleted_products", target);
-    const prods = getStoredProducts().filter((p) => String(p.id) !== target && p.slug !== target);
-    setStoredProducts(prods);
 
-    try {
-      await supabase.from("products").delete().eq("id", target);
-      await supabase.from("products").delete().eq("slug", target);
-    } catch {}
+    const { error } = await supabase.from("products").delete().eq("id", target);
+    if (error) {
+      const { error: slugErr } = await supabase.from("products").delete().eq("slug", target);
+      if (slugErr) return { success: false, error: slugErr.message };
+    }
 
     if (typeof window !== "undefined") {
       window.dispatchEvent(new CustomEvent("kb_products_updated"));
@@ -1718,25 +2073,16 @@ export async function adminDeleteProduct(id: string | number): Promise<{ success
 export async function adminDeleteAllProducts(productIds?: (string | number)[]): Promise<{ success: boolean; error?: string }> {
   try {
     if (productIds && productIds.length > 0) {
-      const targets = new Set(productIds.map(String));
-      targets.forEach((t) => addToDeletedSet("abm_deleted_products", t));
-      const remaining = getStoredProducts().filter((p) => !targets.has(String(p.id)) && !targets.has(p.slug));
-      setStoredProducts(remaining);
-
-      try {
-        await supabase.from("products").delete().in("id", Array.from(targets));
-      } catch {}
+      const idList = productIds.map(String);
+      // Delete in chunks of 100 to avoid PostgREST URL length limits
+      for (let i = 0; i < idList.length; i += 100) {
+        const chunk = idList.slice(i, i + 100);
+        const { error } = await supabase.from("products").delete().in("id", chunk);
+        if (error) return { success: false, error: error.message };
+      }
     } else {
-      const allCurrent = getStoredProducts();
-      allCurrent.forEach((p) => {
-        addToDeletedSet("abm_deleted_products", p.id);
-        if (p.slug) addToDeletedSet("abm_deleted_products", p.slug);
-      });
-      setStoredProducts([]);
-
-      try {
-        await supabase.from("products").delete().neq("id", "0");
-      } catch {}
+      const { error } = await supabase.from("products").delete().neq("id", "__never__");
+      if (error) return { success: false, error: error.message };
     }
 
     if (typeof window !== "undefined") {
@@ -1755,7 +2101,7 @@ export async function adminSaveCategory(category: Partial<Category>): Promise<{ 
       id: category.id || `CAT-${Date.now()}`,
       name: category.name || "New Category",
       slug: category.slug || `cat-${Date.now()}`,
-      image_url: category.image_url || "/images/categories/bridal-silk.webp",
+      image_url: category.image_url || "/images/categories/kitchen.webp",
       parent_slug: category.parent_slug || null,
       level: category.level || 1,
       subcategories: category.subcategories || [],
@@ -1764,33 +2110,28 @@ export async function adminSaveCategory(category: Partial<Category>): Promise<{ 
       created_at: new Date().toISOString(),
     };
 
-    // 1. Update local cache
+    const { error } = await supabase.from("categories").upsert(
+      {
+        id: String(newCat.id),
+        name: newCat.name,
+        slug: newCat.slug,
+        image_url: newCat.image_url,
+        parent_slug: newCat.parent_slug,
+        level: newCat.level || 1,
+        subcategories: newCat.subcategories || [],
+        show_on_homepage: newCat.show_on_homepage,
+        sort_order: newCat.sort_order,
+      },
+      { onConflict: "slug" }
+    );
+
+    if (error) return { success: false, error: error.message };
+
     const cats = getStoredCategories();
     const idx = cats.findIndex((c) => String(c.id) === String(newCat.id) || c.slug === newCat.slug);
-    if (idx >= 0) {
-      cats[idx] = { ...cats[idx], ...newCat };
-    } else {
-      cats.push(newCat);
-    }
+    if (idx >= 0) cats[idx] = { ...cats[idx], ...newCat };
+    else cats.push(newCat);
     setStoredCategories(cats);
-
-    // 2. Try remote database sync
-    try {
-      await supabase.from("categories").upsert(
-        {
-          id: String(newCat.id),
-          name: newCat.name,
-          slug: newCat.slug,
-          image_url: newCat.image_url,
-          parent_slug: newCat.parent_slug,
-          level: newCat.level || 1,
-          subcategories: newCat.subcategories || [],
-          show_on_homepage: newCat.show_on_homepage,
-          sort_order: newCat.sort_order,
-        },
-        { onConflict: "slug" }
-      );
-    } catch {}
 
     if (typeof window !== "undefined") {
       window.dispatchEvent(new CustomEvent("kb_categories_updated"));
@@ -1804,12 +2145,11 @@ export async function adminSaveCategory(category: Partial<Category>): Promise<{ 
 
 export async function adminDeleteCategory(id: string | number): Promise<{ success: boolean; error?: string }> {
   try {
+    const { error } = await supabase.from("categories").delete().or(`id.eq.${id},slug.eq.${id}`);
+    if (error) return { success: false, error: error.message };
+
     const cats = getStoredCategories().filter((c) => String(c.id) !== String(id) && c.slug !== String(id));
     setStoredCategories(cats);
-
-    try {
-      await supabase.from("categories").delete().or(`id.eq.${id},slug.eq.${id}`);
-    } catch {}
 
     if (typeof window !== "undefined") {
       window.dispatchEvent(new CustomEvent("kb_categories_updated"));
@@ -1827,19 +2167,29 @@ export async function adminAddSubcategory(
   subSlug: string
 ): Promise<{ success: boolean; error?: string }> {
   try {
-    const cats = getStoredCategories();
+    const cats = await getCategories();
     const parentCat = cats.find((c) => c.slug === categorySlug);
     if (!parentCat) return { success: false, error: "Parent category not found" };
 
-    if (!parentCat.subcategories) parentCat.subcategories = [];
-    parentCat.subcategories.push({
-      id: Date.now(),
-      name: subName,
-      slug: subSlug,
-      parent_slug: categorySlug,
-      child_subcategories: [],
-    });
+    const updatedSubs = [
+      ...(parentCat.subcategories || []),
+      {
+        id: Date.now(),
+        name: subName,
+        slug: subSlug,
+        parent_slug: categorySlug,
+        child_subcategories: [],
+      },
+    ];
 
+    const { error } = await supabase
+      .from("categories")
+      .update({ subcategories: updatedSubs })
+      .eq("slug", categorySlug);
+
+    if (error) return { success: false, error: error.message };
+
+    parentCat.subcategories = updatedSubs;
     setStoredCategories(cats);
     if (typeof window !== "undefined") {
       window.dispatchEvent(new CustomEvent("kb_categories_updated"));
@@ -1858,20 +2208,29 @@ export async function adminAddChildSubcategory(
   childSlug: string
 ): Promise<{ success: boolean; error?: string }> {
   try {
-    const cats = getStoredCategories();
+    const cats = await getCategories();
     const parentCat = cats.find((c) => c.slug === categorySlug);
     if (!parentCat || !parentCat.subcategories) return { success: false, error: "Subcategory parent not found" };
 
-    const sub = parentCat.subcategories.find((s) => s.slug === subcategorySlug);
-    if (!sub) return { success: false, error: "Subcategory not found" };
-
-    if (!sub.child_subcategories) sub.child_subcategories = [];
-    sub.child_subcategories.push({
-      id: Date.now(),
-      name: childName,
-      slug: childSlug,
+    const updatedSubs = parentCat.subcategories.map((s) => {
+      if (s.slug !== subcategorySlug) return s;
+      return {
+        ...s,
+        child_subcategories: [
+          ...(s.child_subcategories || []),
+          { id: Date.now(), name: childName, slug: childSlug },
+        ],
+      };
     });
 
+    const { error } = await supabase
+      .from("categories")
+      .update({ subcategories: updatedSubs })
+      .eq("slug", categorySlug);
+
+    if (error) return { success: false, error: error.message };
+
+    parentCat.subcategories = updatedSubs;
     setStoredCategories(cats);
     if (typeof window !== "undefined") {
       window.dispatchEvent(new CustomEvent("kb_categories_updated"));
@@ -1886,17 +2245,30 @@ export async function adminAddChildSubcategory(
 export async function adminDeleteSubcategory(
   categorySlug: string,
   subcategorySlug: string
-): Promise<{ success: boolean }> {
-  const cats = getStoredCategories();
-  const parentCat = cats.find((c) => c.slug === categorySlug);
-  if (parentCat && parentCat.subcategories) {
-    parentCat.subcategories = parentCat.subcategories.filter((s) => s.slug !== subcategorySlug);
+): Promise<{ success: boolean; error?: string }> {
+  try {
+    const cats = await getCategories();
+    const parentCat = cats.find((c) => c.slug === categorySlug);
+    if (!parentCat) return { success: false, error: "Category not found" };
+
+    const updatedSubs = (parentCat.subcategories || []).filter((s) => s.slug !== subcategorySlug);
+    const { error } = await supabase
+      .from("categories")
+      .update({ subcategories: updatedSubs })
+      .eq("slug", categorySlug);
+
+    if (error) return { success: false, error: error.message };
+
+    parentCat.subcategories = updatedSubs;
     setStoredCategories(cats);
     if (typeof window !== "undefined") {
       window.dispatchEvent(new CustomEvent("kb_categories_updated"));
     }
+    return { success: true };
+  } catch (err: unknown) {
+    const msg = err instanceof Error ? err.message : "Failed to delete subcategory";
+    return { success: false, error: msg };
   }
-  return { success: true };
 }
 
 export async function adminUpdateOrderStatus(orderId: string | number, status: Order["status"]): Promise<{ success: boolean; error?: string }> {
@@ -1908,9 +2280,8 @@ export async function adminUpdateOrderStatus(orderId: string | number, status: O
       setStoredOrders(ords);
     }
 
-    try {
-      await supabase.from("orders").update({ status }).eq("id", orderId);
-    } catch {}
+    const { error } = await supabase.from("orders").update({ status }).eq("id", orderId);
+    if (error) return { success: false, error: error.message };
 
     if (typeof window !== "undefined") {
       window.dispatchEvent(new CustomEvent("kb_orders_updated"));
@@ -1939,17 +2310,16 @@ export async function adminUpdateOrderHhcDispatch(
       setStoredOrders(ords);
     }
 
-    try {
-      await supabase
-        .from("orders")
-        .update({
-          status: "Shipped",
-          hhc_order_id: String(hhcOrderId),
-          tracking_number: trackingNumber,
-          courier_name: courierName,
-        })
-        .eq("id", orderId);
-    } catch {}
+    const { error } = await supabase
+      .from("orders")
+      .update({
+        status: "Shipped",
+        hhc_order_id: String(hhcOrderId),
+        tracking_number: trackingNumber,
+        courier_name: courierName,
+      })
+      .eq("id", orderId);
+    if (error) return { success: false, error: error.message };
 
     if (typeof window !== "undefined") {
       window.dispatchEvent(new CustomEvent("kb_orders_updated"));
@@ -1974,9 +2344,8 @@ export async function adminUpdateOrder(
       setStoredOrders(ords);
     }
 
-    try {
-      await supabase.from("orders").update(payload).or(`id.eq.${target},order_number.eq.${target}`);
-    } catch {}
+    const { error } = await supabase.from("orders").update(payload).or(`id.eq.${target},order_number.eq.${target}`);
+    if (error) return { success: false, error: error.message };
 
     if (typeof window !== "undefined") {
       window.dispatchEvent(new CustomEvent("kb_orders_updated"));
@@ -1991,9 +2360,8 @@ export async function adminUpdateOrder(
 export async function adminDeleteAllOrders(): Promise<{ success: boolean; error?: string }> {
   try {
     setStoredOrders([]);
-    try {
-      await supabase.from("orders").delete().neq("id", "0");
-    } catch {}
+    const { error } = await supabase.from("orders").delete().neq("id", "0");
+    if (error) return { success: false, error: error.message };
 
     if (typeof window !== "undefined") {
       window.dispatchEvent(new CustomEvent("kb_orders_updated"));
@@ -2016,13 +2384,12 @@ export async function adminSaveSettings(settings: Partial<SiteSettings>): Promis
     };
     setStoredSettings(updated);
 
-    try {
-      await supabase.from("store_settings").upsert({
-        id: 1,
-        ...updated,
-        updated_at: new Date().toISOString()
-      });
-    } catch {}
+    const { error } = await supabase.from("store_settings").upsert({
+      id: 1,
+      ...updated,
+      updated_at: new Date().toISOString()
+    });
+    if (error) return { success: false, error: error.message };
 
     if (typeof window !== "undefined") {
       window.dispatchEvent(new CustomEvent("kb_settings_updated", { detail: updated }));

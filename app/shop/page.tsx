@@ -1,23 +1,27 @@
 "use client";
 
 import React, { useState, useEffect } from "react";
-import { Filter, ChevronLeft, ChevronRight, X, SlidersHorizontal, Check } from "lucide-react";
+import { Filter, X, SlidersHorizontal, Check, Search } from "lucide-react";
 import { Product, Category } from "@/lib/types";
-import { getProducts, getCategories } from "@/lib/db";
+import { getProducts, getCategories, getCategoryProductCounts } from "@/lib/db";
 import { useCart } from "@/context/CartContext";
 import ProductCard from "@/components/ProductCard";
 import { ProductGridSkeleton } from "@/components/Shimmer";
+import PaginationBar from "@/components/PaginationBar";
 
 export default function ShopPage() {
   const { openQuickCheckout, addToCart } = useCart();
 
   const [products, setProducts] = useState<Product[]>([]);
   const [total, setTotal] = useState(0);
+  const [totalCatalogActive, setTotalCatalogActive] = useState(0);
+  const [categoryCounts, setCategoryCounts] = useState<Record<string, number>>({});
   const [categories, setCategories] = useState<Category[]>([]);
   const [loading, setLoading] = useState(true);
 
   // Filters & Pagination
   const [selectedCategory, setSelectedCategory] = useState<string>("");
+  const [searchInput, setSearchInput] = useState("");
   const [searchQuery, setSearchQuery] = useState("");
   const [sortBy, setSortBy] = useState<"latest" | "price_low" | "price_high">("latest");
   const [currentPage, setCurrentPage] = useState(1);
@@ -28,12 +32,29 @@ export default function ShopPage() {
   const [tempCategory, setTempCategory] = useState<string>("");
 
   useEffect(() => {
-    async function fetchCategories() {
-      const cats = await getCategories();
+    async function fetchCategoriesAndCounts() {
+      const [cats, countsRes] = await Promise.all([
+        getCategories(),
+        getCategoryProductCounts(),
+      ]);
       setCategories(cats);
+      const map: Record<string, number> = {};
+      Object.entries(countsRes.byCategory).forEach(([slug, c]) => {
+        map[slug] = c.active_count;
+      });
+      setCategoryCounts(map);
+      setTotalCatalogActive(countsRes.totals.active);
     }
-    fetchCategories();
+    fetchCategoriesAndCounts();
   }, []);
+
+  useEffect(() => {
+    const timer = setTimeout(() => {
+      setSearchQuery(searchInput.trim());
+      setCurrentPage(1);
+    }, 250);
+    return () => clearTimeout(timer);
+  }, [searchInput]);
 
   useEffect(() => {
     async function loadShopData() {
@@ -41,18 +62,12 @@ export default function ShopPage() {
       const res = await getProducts({
         category: selectedCategory || undefined,
         search: searchQuery || undefined,
+        sortBy,
         offset: (currentPage - 1) * pageSize,
         limit: pageSize,
       });
 
-      let sorted = [...res.products];
-      if (sortBy === "price_low") {
-        sorted.sort((a, b) => a.price - b.price);
-      } else if (sortBy === "price_high") {
-        sorted.sort((a, b) => b.price - a.price);
-      }
-
-      setProducts(sorted);
+      setProducts(res.products);
       setTotal(res.total);
       setLoading(false);
     }
@@ -83,12 +98,23 @@ export default function ShopPage() {
               : "All Products Collection"}
           </h1>
           <p className="text-xs text-slate-500 mt-0.5">
-            Showing {products.length} of {total} products (8 items per page)
+            Showing {products.length} of {total.toLocaleString()} products (12 items per page)
           </p>
         </div>
 
-        {/* Sort Controls & Mobile Filter Button */}
-        <div className="flex items-center gap-2 self-start sm:self-auto">
+        {/* Search, Sort Controls & Mobile Filter Button */}
+        <div className="flex flex-wrap items-center gap-2 self-start sm:self-auto">
+          <div className="relative">
+            <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+            <input
+              type="text"
+              value={searchInput}
+              onChange={(e) => setSearchInput(e.target.value)}
+              placeholder="Search products or SKU..."
+              className="pl-8 pr-3 py-2 bg-white border border-slate-300 rounded-xl text-xs font-medium text-slate-700 focus:outline-none focus:ring-2 focus:ring-brand-pink/20 w-44 sm:w-56"
+            />
+          </div>
+
           <button
             type="button"
             onClick={() => {
@@ -103,7 +129,10 @@ export default function ShopPage() {
 
           <select
             value={sortBy}
-            onChange={(e) => setSortBy(e.target.value as "latest" | "price_low" | "price_high")}
+            onChange={(e) => {
+              setSortBy(e.target.value as "latest" | "price_low" | "price_high");
+              setCurrentPage(1);
+            }}
             className="bg-white border border-slate-300 rounded-xl px-3 py-2 text-xs font-medium text-slate-700 focus:outline-none focus:ring-2 focus:ring-brand-pink/20"
           >
             <option value="latest">Sort: Newest First</option>
@@ -128,13 +157,14 @@ export default function ShopPage() {
                   setSelectedCategory("");
                   setCurrentPage(1);
                 }}
-                className={`w-full text-left px-3 py-2 rounded-xl text-xs font-semibold transition ${
+                className={`w-full text-left px-3 py-2 rounded-xl text-xs font-semibold transition flex items-center justify-between ${
                   selectedCategory === ""
                     ? "bg-brand-pink text-white shadow-sm"
                     : "text-slate-700 hover:bg-slate-50"
                 }`}
               >
-                All Categories ({total})
+                <span>All Categories</span>
+                <span className="text-[10px] opacity-80">{(totalCatalogActive || total).toLocaleString()}</span>
               </button>
               {categories.map((cat) => (
                 <button
@@ -144,13 +174,16 @@ export default function ShopPage() {
                     setSelectedCategory(cat.slug);
                     setCurrentPage(1);
                   }}
-                  className={`w-full text-left px-3 py-2 rounded-xl text-xs font-semibold transition ${
+                  className={`w-full text-left px-3 py-2 rounded-xl text-xs font-semibold transition flex items-center justify-between ${
                     selectedCategory === cat.slug
                       ? "bg-brand-pink text-white shadow-sm"
                       : "text-slate-700 hover:bg-slate-50"
                   }`}
                 >
-                  {cat.name}
+                  <span className="truncate">{cat.name}</span>
+                  <span className="text-[10px] opacity-75 ml-2 shrink-0">
+                    {categoryCounts[cat.slug] ?? 0}
+                  </span>
                 </button>
               ))}
             </div>
@@ -165,16 +198,19 @@ export default function ShopPage() {
           </div>
         </aside>
 
-        {/* Main Product Grid (Strict 8 items per page) */}
+        {/* Main Product Grid (Strict 12 items per page) */}
         <div className="md:col-span-3 space-y-6">
           {loading ? (
-            <ProductGridSkeleton count={8} />
+            <ProductGridSkeleton count={12} />
           ) : products.length === 0 ? (
             <div className="bg-white rounded-2xl p-10 border border-slate-200 text-center space-y-3">
               <p className="text-sm font-bold text-slate-700">No products found in this category.</p>
               <button
                 type="button"
-                onClick={() => setSelectedCategory("")}
+                onClick={() => {
+                  setSelectedCategory("");
+                  setSearchInput("");
+                }}
                 className="text-xs font-bold text-brand-pink hover:underline"
               >
                 Clear Filters & Show All
@@ -193,48 +229,15 @@ export default function ShopPage() {
             </div>
           )}
 
-          {/* Strict Pagination (Page 1, 2, 3...) */}
-          {totalPages > 1 && (
-            <div className="pt-4 flex items-center justify-center gap-2">
-              <button
-                type="button"
-                disabled={currentPage <= 1}
-                onClick={() => setCurrentPage((p) => Math.max(1, p - 1))}
-                className="p-2 rounded-xl border border-slate-300 bg-white text-slate-700 hover:bg-slate-50 disabled:opacity-40 transition"
-                aria-label="Previous page"
-              >
-                <ChevronLeft className="w-4 h-4" />
-              </button>
-
-              {Array.from({ length: totalPages }).map((_, idx) => {
-                const pageNumber = idx + 1;
-                return (
-                  <button
-                    key={pageNumber}
-                    type="button"
-                    onClick={() => setCurrentPage(pageNumber)}
-                    className={`w-9 h-9 rounded-xl text-xs font-bold transition ${
-                      currentPage === pageNumber
-                        ? "bg-brand-pink text-white shadow-md shadow-brand-pink/20"
-                        : "bg-white border border-slate-200 text-slate-700 hover:bg-slate-50"
-                    }`}
-                  >
-                    {pageNumber}
-                  </button>
-                );
-              })}
-
-              <button
-                type="button"
-                disabled={currentPage >= totalPages}
-                onClick={() => setCurrentPage((p) => Math.min(totalPages, p + 1))}
-                className="p-2 rounded-xl border border-slate-300 bg-white text-slate-700 hover:bg-slate-50 disabled:opacity-40 transition"
-                aria-label="Next page"
-              >
-                <ChevronRight className="w-4 h-4" />
-              </button>
-            </div>
-          )}
+          {/* Windowed Pagination (Safe for 6,000+ products / 500+ pages) */}
+          <PaginationBar
+            currentPage={currentPage}
+            totalPages={totalPages}
+            onPageChange={(page) => {
+              setCurrentPage(page);
+              window.scrollTo({ top: 0, behavior: "smooth" });
+            }}
+          />
         </div>
       </div>
 

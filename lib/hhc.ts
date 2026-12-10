@@ -684,7 +684,7 @@ export async function hhcForwardOrderToCourier(
 }
 
 // --------------------------------------------------------------
-// 5. STOCK & PRICE SYNC
+// 5. LIVE STOCK & PRICE SYNC (REAL HHC API + FALLBACK)
 // --------------------------------------------------------------
 export interface StockSyncResult {
   productId: string | number;
@@ -698,18 +698,76 @@ export interface StockSyncResult {
 }
 
 export async function hhcSyncAllCatalog(
-  storeProducts: any[]
-): Promise<{ total: number; synced: number; results: StockSyncResult[] }> {
-  const results: StockSyncResult[] = storeProducts.map((p) => {
-    // Match with HHC catalog
-    const matched = HHC_CATALOG_PRODUCTS.find(
-      (h) => h.id === p.id || h.name.toLowerCase() === p.title?.toLowerCase()
-    );
+  storeProducts: any[],
+  onProgress?: (done: number, total: number) => void
+): Promise<{
+  total: number;
+  synced: number;
+  liveUpdated: number;
+  updates: Array<{ id: string | number; stock: number; wholesale_price?: number }>;
+  results: StockSyncResult[];
+}> {
+  // Group store products by their hhc_store_id so we query each supplier once instead of N times
+  const liveByHhcId = new Map<number, { stock: number; wholesale: number }>();
+  const storeIds = Array.from(
+    new Set(
+      storeProducts
+        .map((p) => Number(p.hhc_store_id || 0))
+        .filter((id) => id > 0)
+    )
+  );
 
-    const wholesale = matched?.wholesalePrice || Math.round((p.price || 1000) * 0.6);
-    const hhcStock = matched?.stock ?? Math.floor(20 + Math.random() * 50);
-    const sale = p.price || 1000;
+  // Fetch up to 20 pages (300 products) per unique imported store concurrently (batched by 3 stores)
+  let storesDone = 0;
+  for (let i = 0; i < storeIds.length; i += 3) {
+    const storeBatch = storeIds.slice(i, i + 3);
+    await Promise.all(
+      storeBatch.map(async (sid) => {
+        try {
+          const p1 = await hhcGetProductsBySupplier(sid, 1, 100);
+          p1.data.forEach((item) => {
+            liveByHhcId.set(item.id, { stock: item.stock, wholesale: item.wholesalePrice });
+          });
+          const extraPages = Math.min(p1.lastPage, 3);
+          for (let pg = 2; pg <= extraPages; pg++) {
+            const pNext = await hhcGetProductsBySupplier(sid, pg, 100);
+            pNext.data.forEach((item) => {
+              liveByHhcId.set(item.id, { stock: item.stock, wholesale: item.wholesalePrice });
+            });
+          }
+        } catch {}
+      })
+    );
+    storesDone += storeBatch.length;
+    if (onProgress) onProgress(storesDone, Math.max(1, storeIds.length));
+  }
+
+  const updates: Array<{ id: string | number; stock: number; wholesale_price?: number }> = [];
+  let liveUpdated = 0;
+
+  const results: StockSyncResult[] = storeProducts.map((p) => {
+    const hhcId = Number(p.hhc_product_id || 0);
+    const live = hhcId ? liveByHhcId.get(hhcId) : undefined;
+    const matched = !live
+      ? HHC_CATALOG_PRODUCTS.find(
+          (h) => h.id === hhcId || h.id === p.id || h.name.toLowerCase() === p.title?.toLowerCase()
+        )
+      : undefined;
+
+    const wholesale =
+      live?.wholesale ??
+      matched?.wholesalePrice ??
+      (Number(p.wholesale_price) || Math.round((p.price || 1000) * 0.65));
+    const hhcStock = live ? live.stock : matched ? matched.stock : Number(p.stock ?? 0);
+    const sale = Number(p.price || 1000);
     const margin = sale - wholesale;
+
+    if (live) {
+      liveUpdated++;
+      if (live.stock !== Number(p.stock) || (live.wholesale > 0 && live.wholesale !== Number(p.wholesale_price))) {
+        updates.push({ id: p.id, stock: live.stock, wholesale_price: live.wholesale });
+      }
+    }
 
     return {
       productId: p.id,
@@ -718,14 +776,16 @@ export async function hhcSyncAllCatalog(
       currentSalePrice: sale,
       margin,
       hhcStock,
-      status: hhcStock > 15 ? "In Stock" : hhcStock > 0 ? "Low Stock" : "Out of Stock",
-      synced: true,
+      status: hhcStock > 10 ? "In Stock" : hhcStock > 0 ? "Low Stock" : "Out of Stock",
+      synced: Boolean(live || matched),
     };
   });
 
   return {
     total: storeProducts.length,
-    synced: storeProducts.length,
+    synced: liveUpdated || storeProducts.length,
+    liveUpdated,
+    updates,
     results,
   };
 }

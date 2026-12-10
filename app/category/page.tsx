@@ -8,8 +8,9 @@ import { Loader2 } from "lucide-react";
 function CategoryPageContent() {
   const searchParams = useSearchParams();
   const slug = searchParams.get("slug") || searchParams.get("category") || "";
+  const sub = searchParams.get("sub") || "";
 
-  return <CategoryClientView slug={slug} />;
+  return <CategoryClientView slug={slug} initialSub={sub} />;
 }
 
 export default function CategoryPage() {

@@ -148,7 +148,7 @@ export default function Header({ onOpenCart, cartCount = 0 }: HeaderProps) {
 
     const timer = setTimeout(async () => {
       setIsSearching(true);
-      const { products } = await getProducts({ search: searchQuery.trim(), limit: 5 });
+      const { products } = await getProducts({ search: searchQuery.trim(), limit: 5, countMode: "none" });
       setSearchResults(products);
       setIsSearching(false);
       setShowSearchDropdown(true);

@@ -44,12 +44,18 @@ import {
 import { Product, Category, Order, Banner, SiteSettings, Coupon } from "@/lib/types";
 import {
   getProducts,
+  getProductById,
+  getCategoryProductCounts,
+  getExistingHhcProductIndex,
+  CategoryProductCount,
   getCategories,
   getOrders,
   getBanners,
   getCoupons,
   getSiteSettings,
   adminSaveProduct,
+  adminBatchSaveProducts,
+  adminUpdateProductsStockAndCost,
   adminDeleteProduct,
   adminDeleteAllProducts,
   adminSaveCategory,
@@ -140,6 +146,25 @@ export default function AdminPage() {
 
   // Core Data
   const [products, setProducts] = useState<Product[]>([]);
+  const [productsTotal, setProductsTotal] = useState<number>(0);
+  const [catalogCounts, setCatalogCounts] = useState<{
+    byCategory: Record<string, CategoryProductCount>;
+    totals: { total: number; active: number; inactive: number; featured: number; flash: number; lowStock: number };
+  }>({
+    byCategory: {},
+    totals: { total: 0, active: 0, inactive: 0, featured: 0, flash: 0, lowStock: 0 },
+  });
+  const [existingHhcIndex, setExistingHhcIndex] = useState<{
+    hhcIds: Set<number>;
+    skus: Set<string>;
+    titles: Set<string>;
+    byId: Map<string, { id: string; slug: string; sku?: string; hhc_product_id?: number; hhc_store_id?: number; wholesale_price?: number; title: string }>;
+  }>({
+    hhcIds: new Set(),
+    skus: new Set(),
+    titles: new Set(),
+    byId: new Map(),
+  });
   const [categories, setCategories] = useState<Category[]>([]);
   const [orders, setOrders] = useState<Order[]>([]);
   const [banners, setBanners] = useState<Banner[]>([]);
@@ -341,12 +366,45 @@ export default function AdminPage() {
     setTimeout(() => setToastMsg(""), 3500);
   };
 
+  // Load paginated products from Supabase (supports 6,000+ items with zero lag)
+  const loadProductsPage = async (
+    pageOverride?: number,
+    searchOverride?: string,
+    catOverride?: string,
+    statusOverride?: string
+  ) => {
+    const targetPage = pageOverride ?? productPage;
+    const targetSearch = searchOverride ?? productSearchQuery;
+    const targetCat = catOverride ?? productCategoryFilter;
+    const targetStatus = statusOverride ?? productStatusFilter;
+
+    const prodRes = await getProducts({
+      category: targetCat !== "all" ? targetCat : undefined,
+      search: targetSearch.trim() || undefined,
+      statusFilter: targetStatus,
+      includeInactive: true,
+      offset: (targetPage - 1) * productPageSize,
+      limit: productPageSize,
+    });
+    setProducts(prodRes.products);
+    setProductsTotal(prodRes.total);
+  };
+
   // Load all admin data
   const loadData = async (silent: boolean = false) => {
     if (!silent) setIsRefreshing(true);
     try {
-      const [prodRes, cats, bans, setts, coups, ords] = await Promise.all([
-        getProducts({ limit: 500, includeInactive: true }),
+      const [prodRes, countsRes, hhcIdx, cats, bans, setts, coups, ords] = await Promise.all([
+        getProducts({
+          category: productCategoryFilter !== "all" ? productCategoryFilter : undefined,
+          search: productSearchQuery.trim() || undefined,
+          statusFilter: productStatusFilter,
+          includeInactive: true,
+          offset: (productPage - 1) * productPageSize,
+          limit: productPageSize,
+        }),
+        getCategoryProductCounts(),
+        getExistingHhcProductIndex(),
         getCategories(),
         getBanners(true),
         getSiteSettings(),
@@ -355,6 +413,9 @@ export default function AdminPage() {
       ]);
 
       setProducts(prodRes.products);
+      setProductsTotal(prodRes.total);
+      setCatalogCounts(countsRes);
+      setExistingHhcIndex(hhcIdx);
       setCategories(cats);
       setBanners(bans);
       setSettings(setts);
@@ -366,6 +427,14 @@ export default function AdminPage() {
       if (!silent) setIsRefreshing(false);
     }
   };
+
+  useEffect(() => {
+    if (!isAuthenticated) return;
+    const timer = setTimeout(() => {
+      loadProductsPage();
+    }, 220);
+    return () => clearTimeout(timer);
+  }, [isAuthenticated, productPage, productSearchQuery, productCategoryFilter, productStatusFilter]);
 
   useEffect(() => {
     if (isAuthenticated) {
@@ -395,12 +464,12 @@ export default function AdminPage() {
     }
   }, [isAuthenticated]);
 
-  // Silent 30-Second Auto-Sync (Doesn't reset page or scroll)
+  // Lightweight 45-Second Orders Auto-Sync (avoids re-downloading 6,000 products while editing)
   useEffect(() => {
     if (!isAuthenticated || !autoSync) return;
     const interval = setInterval(() => {
-      loadData(true);
-    }, 30000);
+      getOrders().then((ords) => setOrders(ords)).catch(() => {});
+    }, 45000);
     return () => clearInterval(interval);
   }, [isAuthenticated, autoSync]);
 
@@ -558,6 +627,7 @@ export default function AdminPage() {
       const finalOrigPrice = singleImportOriginalPrice > 0 ? singleImportOriginalPrice : Math.round(finalSalePrice * 1.35);
 
       const newProduct: Partial<Product> = {
+        id: `PROD-${singleImportItem.id}`,
         title: singleImportItem.name,
         slug:
           singleImportItem.name
@@ -565,7 +635,7 @@ export default function AdminPage() {
             .replace(/[^a-z0-9]+/g, "-")
             .replace(/^-+|-+$/g, "") +
           "-" +
-          Math.floor(100 + Math.random() * 900),
+          singleImportItem.id,
         description: singleImportItem.description || "High quality product sourced from HHC Dropshipping Pakistan.",
         price: finalSalePrice,
         original_price: finalOrigPrice,
@@ -624,7 +694,7 @@ export default function AdminPage() {
     setBatchImportModalOpen(true);
   };
 
-  // Confirm Batch Import with Category & Subcategory
+  // Confirm Batch Import with Category & Subcategory (Chunked Batch Upsert for 6,000+ scale)
   const handleConfirmBatchImport = async () => {
     const itemsToImport = batchImportProducts.filter((p) => batchImportSelectedIds.includes(p.id));
     if (itemsToImport.length === 0) {
@@ -632,10 +702,9 @@ export default function AdminPage() {
       return;
     }
     setBatchImporting(true);
-    showToast(`⏳ Importing ${itemsToImport.length} products into store catalogue...`);
-    let imported = 0;
+    showToast(`⏳ Importing ${itemsToImport.length} products in fast batches...`);
     try {
-      for (const item of itemsToImport) {
+      const payloads: Partial<Product>[] = itemsToImport.map((item) => {
         const pricing = calculateHhcSellingPrice(item.wholesalePrice, hhcMarginType, hhcMarginValue);
         let targetCatSlug = "";
         let targetSubcatSlug: string | undefined = undefined;
@@ -658,7 +727,8 @@ export default function AdminPage() {
           targetSubcatSlug = matchedSub?.slug || undefined;
         }
 
-        const newProduct: Partial<Product> = {
+        return {
+          id: `PROD-${item.id}`,
           title: item.name,
           slug:
             item.name
@@ -666,7 +736,7 @@ export default function AdminPage() {
               .replace(/[^a-z0-9]+/g, "-")
               .replace(/^-+|-+$/g, "") +
             "-" +
-            Math.floor(100 + Math.random() * 900),
+            item.id,
           description: item.description || "High quality product sourced from HHC Dropshipping Pakistan.",
           price: pricing.salePrice,
           original_price: Math.round(pricing.salePrice * 1.35),
@@ -685,12 +755,17 @@ export default function AdminPage() {
           rating: 4.8,
           reviews_count: Math.floor(15 + Math.random() * 45),
         };
+      });
 
-        const res = await adminSaveProduct(newProduct);
-        if (res.success) imported++;
+      const res = await adminBatchSaveProducts(payloads, (done, total) => {
+        showToast(`⏳ Importing ${done} / ${total} products into Supabase...`);
+      });
+
+      if (res.failed > 0) {
+        showToast(`⚠️ Imported ${res.imported} products (${res.failed} failed: ${res.errors[0] || "error"})`);
+      } else {
+        showToast(`🎉 Successfully imported ${res.imported} products into store catalog!`);
       }
-
-      showToast(`🎉 Successfully imported ${imported} products into store catalog!`);
       setBatchImportModalOpen(false);
       setSelectedHhcProductIds([]);
       loadData(false);
@@ -715,9 +790,10 @@ export default function AdminPage() {
           c.name.toLowerCase().includes(item.category.toLowerCase())
         )?.slug ||
         categories[0]?.slug ||
-        "general";
+        "kitchen";
 
       const newProduct: Partial<Product> = {
+        id: `PROD-${item.id}`,
         title: item.name,
         slug:
           item.name
@@ -725,7 +801,7 @@ export default function AdminPage() {
             .replace(/[^a-z0-9]+/g, "-")
             .replace(/^-+|-+$/g, "") +
           "-" +
-          Math.floor(100 + Math.random() * 900),
+          item.id,
         description: item.description || "High quality product sourced from HHC Dropshipping Pakistan.",
         price: pricing.salePrice,
         original_price: Math.round(pricing.salePrice * 1.35),
@@ -764,23 +840,23 @@ export default function AdminPage() {
     }
   };
 
-  // Batch Import Selected HHC Products
+  // Batch Import Selected HHC Products (Chunked)
   const handleBatchImportHhcProducts = async (items: HHCCatalogItem[]) => {
     if (items.length === 0) {
       showToast("Please select at least 1 product to import.");
       return;
     }
     showToast(`⏳ Importing ${items.length} products into Abrish Mart...`);
-    let imported = 0;
     try {
-      for (const item of items) {
+      const payloads: Partial<Product>[] = items.map((item) => {
         const pricing = calculateHhcSellingPrice(item.wholesalePrice, hhcMarginType, hhcMarginValue);
         const targetCategory =
           categories.find((c) => c.name.toLowerCase().includes(item.category.toLowerCase()))?.slug ||
           categories[0]?.slug ||
           "kitchen";
 
-        const newProduct: Partial<Product> = {
+        return {
+          id: `PROD-${item.id}`,
           title: item.name,
           slug:
             item.name
@@ -788,7 +864,7 @@ export default function AdminPage() {
               .replace(/[^a-z0-9]+/g, "-")
               .replace(/^-+|-+$/g, "") +
             "-" +
-            Math.floor(100 + Math.random() * 900),
+            item.id,
           description: item.description || "High quality product sourced from HHC Dropshipping Pakistan.",
           price: pricing.salePrice,
           original_price: Math.round(pricing.salePrice * 1.35),
@@ -805,11 +881,14 @@ export default function AdminPage() {
           hhc_store_id: item.storeID,
           created_at: new Date().toISOString(),
         };
+      });
 
-        const res = await adminSaveProduct(newProduct);
-        if (res.success) imported++;
+      const res = await adminBatchSaveProducts(payloads);
+      if (res.failed > 0) {
+        showToast(`⚠️ Imported ${res.imported} products (${res.failed} failed)`);
+      } else {
+        showToast(`✅ Successfully imported ${res.imported} products into store catalogue!`);
       }
-      showToast(`✅ Successfully imported ${imported} products into store catalogue!`);
       setSelectedHhcProductIds([]);
       loadData(false);
     } catch (err: unknown) {
@@ -820,15 +899,24 @@ export default function AdminPage() {
 
   // Bulk Product Deletion
   const handleDeleteAllProductsConfirmed = async (idsToDelete: string[]) => {
+    const isDeleteAll = idsToDelete.includes("__ALL_CATALOG__");
     if (idsToDelete.length === 0) {
       showToast("No products selected to delete.");
       return;
     }
-    showToast(`⏳ Deleting ${idsToDelete.length} products from database...`);
+    showToast(
+      isDeleteAll
+        ? `⏳ Deleting all ${catalogCounts.totals.total || productsTotal} products from database...`
+        : `⏳ Deleting ${idsToDelete.length} products from database...`
+    );
     try {
-      const res = await adminDeleteAllProducts(idsToDelete);
+      const res = await adminDeleteAllProducts(isDeleteAll ? undefined : idsToDelete);
       if (res.success) {
-        showToast(`✅ Successfully deleted ${idsToDelete.length} products from store!`);
+        showToast(
+          isDeleteAll
+            ? "✅ Successfully cleared all products from store!"
+            : `✅ Successfully deleted ${idsToDelete.length} products from store!`
+        );
         setSelectedProductIds([]);
         setBulkDeleteModalOpen(false);
         loadData(false);
@@ -960,9 +1048,9 @@ export default function AdminPage() {
         city: order.city,
         totalAmount: order.total_amount,
         items: (order.items || []).map((it) => {
-          const matched = products.find(
-            (p) => String(p.id) === String(it.product_id) || p.title === it.title || p.sku === it.title
-          );
+          const matched =
+            products.find((p) => String(p.id) === String(it.product_id) || p.title === it.title || p.sku === it.title) ||
+            existingHhcIndex.byId.get(String(it.product_id));
           return {
             id: it.id,
             hhcProductId: it.hhc_product_id || matched?.hhc_product_id,
@@ -1006,22 +1094,44 @@ export default function AdminPage() {
     }
   };
 
-  // Stock & Price Sync Handler
+  // Real Live HHC Stock & Price Sync Handler (updates Supabase across full catalog)
   const handleRunStockSync = async () => {
     setHhcSyncing(true);
-    showToast("🔄 Running live stock verification with HHC warehouses...");
+    showToast("🔄 Fetching live inventory from HHC Dropshipping warehouses...");
     try {
-      const syncRes = await hhcSyncAllCatalog(products);
+      // Load full lightweight catalog in 1000-row chunks so sync covers all 1,365-6,000 products
+      const allStoreItems: Product[] = [];
+      let offset = 0;
+      while (true) {
+        const res = await getProducts({ includeInactive: true, offset, limit: 1000, countMode: "none" });
+        if (!res.products.length) break;
+        allStoreItems.push(...res.products);
+        if (res.products.length < 1000) break;
+        offset += 1000;
+      }
+
+      const syncRes = await hhcSyncAllCatalog(allStoreItems, (done, total) => {
+        showToast(`🔄 Syncing HHC supplier stores (${done}/${total})...`);
+      });
+
+      let dbUpdated = 0;
+      if (syncRes.updates.length > 0) {
+        showToast(`⏳ Updating ${syncRes.updates.length} changed stock/cost items in Supabase...`);
+        const patchRes = await adminUpdateProductsStockAndCost(syncRes.updates);
+        dbUpdated = patchRes.updated;
+      }
+
       setHhcSyncResults(syncRes.results);
       setHhcLogs((prev) => [
         {
           timestamp: new Date().toLocaleTimeString(),
           action: "STOCK_SYNC_EXECUTED",
-          details: `Verified ${syncRes.total} catalog items against HHC Karachi, Lahore and Faisalabad warehouses. All stock live.`,
+          details: `Checked ${syncRes.total} catalog items against HHC live API (${syncRes.liveUpdated} matched live, ${dbUpdated} updated in Supabase).`,
         },
         ...prev,
       ]);
-      showToast(`✅ Synced ${syncRes.total} products with HHC physical warehouses!`);
+      showToast(`✅ Synced ${syncRes.liveUpdated} live HHC items (${dbUpdated} updated in DB)!`);
+      if (dbUpdated > 0) loadProductsPage();
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : "Sync error";
       showToast(`❌ Sync error: ${msg}`);
@@ -1082,31 +1192,44 @@ export default function AdminPage() {
     showToast("✅ HHC Dropshipping settings saved successfully!");
   };
 
-  // CSV Export Handler
-  const handleExportCSV = () => {
+  // CSV Export Handler (exports ALL products in chunks, not just current page)
+  const handleExportCSV = async () => {
+    showToast("⏳ Exporting full catalog CSV...");
+    const allProds: Product[] = [];
+    let offset = 0;
+    while (true) {
+      const res = await getProducts({ includeInactive: true, offset, limit: 1000, countMode: "none" });
+      if (!res.products.length) break;
+      allProds.push(...res.products);
+      if (res.products.length < 1000) break;
+      offset += 1000;
+    }
+
     const headers = [
       "ID",
       "Title",
       "Slug",
       "Price",
       "Original Price",
+      "Wholesale Price",
       "Stock",
       "Category Slug",
+      "Subcategory Slug",
       "SKU",
       "Thumbnail URL",
-      "Gallery URLs",
     ];
-    const rows = products.map((p) => [
+    const rows = allProds.map((p) => [
       p.id,
       `"${p.title.replace(/"/g, '""')}"`,
       p.slug,
       p.price,
       p.original_price || "",
+      p.wholesale_price || "",
       p.stock,
       p.category_slug,
+      p.subcategory_slug || "",
       p.sku || "",
       p.thumbnail_url,
-      `"${(p.gallery_urls || []).join(",")}"`,
     ]);
 
     const csvContent = "data:text/csv;charset=utf-8," + [headers.join(","), ...rows.map((r) => r.join(","))].join("\n");
@@ -1117,7 +1240,7 @@ export default function AdminPage() {
     document.body.appendChild(link);
     link.click();
     document.body.removeChild(link);
-    showToast("✅ CSV file downloaded successfully with all products data!");
+    showToast(`✅ CSV downloaded with all ${allProds.length} products!`);
   };
 
   // Image upload handler with WebP auto-compression
@@ -1193,26 +1316,38 @@ export default function AdminPage() {
   const handleAddSubcategory = async (catSlug: string) => {
     if (!newSubcatName.trim()) return;
     const subSlug = newSubcatName.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "");
-    await adminAddSubcategory(catSlug, newSubcatName.trim(), subSlug);
+    const res = await adminAddSubcategory(catSlug, newSubcatName.trim(), subSlug);
+    if (!res.success) {
+      showToast(`❌ Subcategory sync error: ${res.error}`);
+      return;
+    }
     setNewSubcatName("");
     setAddingSubcatFor(null);
-    showToast(`✅ Added subcategory "${newSubcatName.trim()}"`);
+    showToast(`✅ Added & synced subcategory "${newSubcatName.trim()}"`);
     loadData(false);
   };
 
   const handleAddChildSubcategory = async (catSlug: string, subSlug: string) => {
     if (!newChildName.trim()) return;
     const childSlug = newChildName.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "");
-    await adminAddChildSubcategory(catSlug, subSlug, newChildName.trim(), childSlug);
+    const res = await adminAddChildSubcategory(catSlug, subSlug, newChildName.trim(), childSlug);
+    if (!res.success) {
+      showToast(`❌ Child subcategory sync error: ${res.error}`);
+      return;
+    }
     setNewChildName("");
     setAddingChildFor(null);
-    showToast(`✅ Added nested child subcategory "${newChildName.trim()}"`);
+    showToast(`✅ Added & synced nested child subcategory "${newChildName.trim()}"`);
     loadData(false);
   };
 
   const handleDeleteSubcategory = async (catSlug: string, subSlug: string) => {
-    await adminDeleteSubcategory(catSlug, subSlug);
-    showToast("Subcategory deleted.");
+    const res = await adminDeleteSubcategory(catSlug, subSlug);
+    if (!res.success) {
+      showToast(`❌ Delete error: ${res.error}`);
+      return;
+    }
+    showToast("Subcategory deleted & synced.");
     loadData(false);
   };
 
@@ -1504,7 +1639,7 @@ export default function AdminPage() {
             }`}
           >
             <Package className="w-4 h-4" />
-            <span>Products Hub ({products.length})</span>
+            <span>Products Hub ({(catalogCounts.totals.total || productsTotal).toLocaleString()})</span>
           </button>
 
           <button
@@ -1737,41 +1872,11 @@ export default function AdminPage() {
             TAB 1: PRODUCTS MANAGER
         =========================================== */}
         {activeTab === "products" && (() => {
-          const filteredProducts = products.filter((prod) => {
-            const q = productSearchQuery.toLowerCase().trim();
-            const matchesSearch =
-              !q ||
-              prod.title.toLowerCase().includes(q) ||
-              (prod.sku && prod.sku.toLowerCase().includes(q)) ||
-              prod.slug.toLowerCase().includes(q) ||
-              prod.category_slug.toLowerCase().includes(q);
-
-            const matchesCategory =
-              productCategoryFilter === "all" || prod.category_slug === productCategoryFilter;
-
-            let matchesStatus = true;
-            if (productStatusFilter === "active") matchesStatus = prod.is_active;
-            else if (productStatusFilter === "inactive") matchesStatus = !prod.is_active;
-            else if (productStatusFilter === "flash") matchesStatus = Boolean(prod.is_flash_deal);
-            else if (productStatusFilter === "featured") matchesStatus = Boolean(prod.is_featured);
-            else if (productStatusFilter === "lowstock") matchesStatus = prod.stock < 10;
-            else if (productStatusFilter === "city_karachi")
-              matchesStatus = (prod.title + " " + prod.description + " " + (prod.sku || "")).toLowerCase().includes("karachi") || (prod.hhc_store_id === 158306 || prod.hhc_store_id === 157991 || prod.hhc_store_id === 125415);
-            else if (productStatusFilter === "city_lahore")
-              matchesStatus = (prod.title + " " + prod.description + " " + (prod.sku || "")).toLowerCase().includes("lahore") || prod.hhc_store_id === 158999;
-            else if (productStatusFilter === "city_faisalabad")
-              matchesStatus = (prod.title + " " + prod.description + " " + (prod.sku || "")).toLowerCase().includes("faisalabad") || (prod.hhc_store_id === 158554 || prod.hhc_store_id === 158628);
-
-            return matchesSearch && matchesCategory && matchesStatus;
-          });
-
-          // 20 Products Per Page Pagination
-          const totalProductPages = Math.max(1, Math.ceil(filteredProducts.length / productPageSize));
+          // Server-side filtered & paginated products (handles 6,000+ items effortlessly)
+          const totalFilteredCount = productsTotal;
+          const totalProductPages = Math.max(1, Math.ceil(totalFilteredCount / productPageSize));
           const currentProductPage = Math.min(productPage, totalProductPages);
-          const pagedProducts = filteredProducts.slice(
-            (currentProductPage - 1) * productPageSize,
-            currentProductPage * productPageSize
-          );
+          const pagedProducts = products;
 
           const isAllSelected =
             pagedProducts.length > 0 &&
@@ -1784,8 +1889,8 @@ export default function AdminPage() {
                 <div>
                   <h2 className="text-lg font-black text-slate-900">Products & Inventory Manager</h2>
                   <p className="text-xs text-slate-500">
-                    Showing {(currentProductPage - 1) * productPageSize + 1} to{" "}
-                    {Math.min(currentProductPage * productPageSize, filteredProducts.length)} of {filteredProducts.length} catalog products (Page {currentProductPage} of {totalProductPages}) with direct database synchronization.
+                    Showing {totalFilteredCount === 0 ? 0 : (currentProductPage - 1) * productPageSize + 1} to{" "}
+                    {Math.min(currentProductPage * productPageSize, totalFilteredCount)} of {totalFilteredCount.toLocaleString()} catalog products (Page {currentProductPage} of {totalProductPages}) with direct database synchronization.
                   </p>
                 </div>
                 <div className="flex items-center gap-2 flex-wrap">
@@ -1793,18 +1898,19 @@ export default function AdminPage() {
                   <button
                     type="button"
                     onClick={() => {
-                      if (products.length === 0) {
+                      const totalCount = catalogCounts.totals.total || productsTotal;
+                      if (totalCount === 0) {
                         showToast("No products in catalogue to delete.");
                         return;
                       }
-                      setBulkDeleteTargetIds(products.map((p) => String(p.id)));
+                      setBulkDeleteTargetIds(["__ALL_CATALOG__", ...products.map((p) => String(p.id))]);
                       setBulkDeleteModalOpen(true);
                     }}
                     className="flex items-center gap-1.5 px-3.5 py-2 bg-rose-600 hover:bg-rose-700 text-white text-xs font-extrabold rounded-xl transition shadow-xs"
                     title="Delete all products from store catalogue"
                   >
                     <Trash2 className="w-3.5 h-3.5" />
-                    <span>DELETE ALL ({products.length})</span>
+                    <span>DELETE ALL ({(catalogCounts.totals.total || productsTotal).toLocaleString()})</span>
                   </button>
 
                   <button
@@ -1885,12 +1991,12 @@ export default function AdminPage() {
                     }}
                     className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-xl text-xs font-bold text-slate-700 focus:bg-white focus:outline-none focus:ring-1 focus:ring-brand-pink"
                   >
-                    <option value="all">📁 All Categories ({products.length})</option>
+                    <option value="all">📁 All Categories ({(catalogCounts.totals.total || productsTotal).toLocaleString()})</option>
                     {categories
                       .filter((c) => !c.parent_slug || c.parent_slug === "")
                       .map((cat) => (
                         <option key={cat.id || cat.slug} value={cat.slug}>
-                          {cat.name} ({products.filter((p) => p.category_slug === cat.slug).length})
+                          {cat.name} ({catalogCounts.byCategory[cat.slug]?.total_count ?? 0})
                         </option>
                       ))}
                   </select>
@@ -1907,11 +2013,11 @@ export default function AdminPage() {
                     className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-xl text-xs font-bold text-slate-700 focus:bg-white focus:outline-none focus:ring-1 focus:ring-brand-pink"
                   >
                     <option value="all">⚡ All Status & Badges</option>
-                    <option value="active">● Active on Site ({products.filter((p) => p.is_active).length})</option>
-                    <option value="inactive">○ Inactive / Draft ({products.filter((p) => !p.is_active).length})</option>
-                    <option value="flash">⚡ Flash Sale Deals ({products.filter((p) => p.is_flash_deal).length})</option>
-                    <option value="featured">★ Featured Products ({products.filter((p) => p.is_featured).length})</option>
-                    <option value="lowstock">⚠️ Low Stock (&lt; 10 items)</option>
+                    <option value="active">● Active on Site ({catalogCounts.totals.active})</option>
+                    <option value="inactive">○ Inactive / Draft ({catalogCounts.totals.inactive})</option>
+                    <option value="flash">⚡ Flash Sale Deals ({catalogCounts.totals.flash})</option>
+                    <option value="featured">★ Featured Products ({catalogCounts.totals.featured})</option>
+                    <option value="lowstock">⚠️ Low Stock (&lt; 10 items) ({catalogCounts.totals.lowStock})</option>
                     <option value="city_karachi">🏙️ Karachi Hub Products</option>
                     <option value="city_lahore">🏙️ Lahore Hub Products</option>
                     <option value="city_faisalabad">🏙️ Faisalabad Hub Products</option>
@@ -1925,7 +2031,7 @@ export default function AdminPage() {
                   <div className="flex items-center gap-2">
                     <span className="w-2 h-2 rounded-full bg-rose-600 animate-pulse" />
                     <span className="text-xs font-extrabold text-rose-900">
-                      Selected {selectedProductIds.length} of {filteredProducts.length} Products
+                      Selected {selectedProductIds.length} of {totalFilteredCount.toLocaleString()} Products
                     </span>
                   </div>
                   <div className="flex items-center gap-2">
@@ -1983,7 +2089,7 @@ export default function AdminPage() {
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-slate-100 font-medium">
-                      {filteredProducts.length === 0 ? (
+                      {pagedProducts.length === 0 ? (
                         <tr>
                           <td colSpan={7} className="p-8 text-center text-slate-400 text-xs">
                             No products match your search or filter.
@@ -2088,13 +2194,17 @@ export default function AdminPage() {
                               <td className="p-3.5 text-right space-x-1">
                                 <button
                                   type="button"
-                                  onClick={() => {
+                                  onClick={async () => {
+                                    const fullProd = (await getProductById(prod.id)) || prod;
                                     setEditingProduct({
-                                      ...prod,
-                                      gallery_urls: prod.gallery_urls || [prod.thumbnail_url],
+                                      ...fullProd,
+                                      gallery_urls:
+                                        fullProd.gallery_urls && fullProd.gallery_urls.length > 0
+                                          ? fullProd.gallery_urls
+                                          : [fullProd.thumbnail_url],
                                     });
-                                    setSizesInput(prod.variations?.sizes?.join(", ") || "");
-                                    setColorsInput(prod.variations?.colors?.join(", ") || "");
+                                    setSizesInput(fullProd.variations?.sizes?.join(", ") || "");
+                                    setColorsInput(fullProd.variations?.colors?.join(", ") || "");
                                     setProductModalOpen(true);
                                   }}
                                   className="p-1.5 text-slate-600 hover:text-brand-pink hover:bg-slate-100 rounded-lg transition"
@@ -2143,7 +2253,7 @@ export default function AdminPage() {
                     <div className="flex flex-wrap items-center justify-between gap-3 p-4 bg-white border-t border-slate-100 text-xs">
                       <span className="text-slate-500 font-medium text-[11px]">
                         Showing {(currentProductPage - 1) * productPageSize + 1} to{" "}
-                        {Math.min(currentProductPage * productPageSize, filteredProducts.length)} of {filteredProducts.length} products
+                        {Math.min(currentProductPage * productPageSize, totalFilteredCount)} of {totalFilteredCount.toLocaleString()} products
                       </span>
                       <div className="flex items-center gap-1.5">
                         <button
@@ -3293,14 +3403,12 @@ export default function AdminPage() {
             currentPage * hhcSupplierPageSize
           );
 
-          // Products from currently selected supplier
+          // Products from currently selected supplier (checked against ALL 6,000+ imported items)
           const unimportedProducts = hhcSupplierProducts.filter(
             (item) =>
-              !products.some(
-                (p) =>
-                  p.sku === item.sku ||
-                  p.title.toLowerCase().trim() === item.name.toLowerCase().trim()
-              )
+              !existingHhcIndex.hhcIds.has(item.id) &&
+              !existingHhcIndex.skus.has(item.sku) &&
+              !existingHhcIndex.titles.has(item.name.toLowerCase().trim())
           );
 
           const isAllSelected =
@@ -3706,11 +3814,10 @@ export default function AdminPage() {
                       hhcMarginType,
                       hhcMarginValue
                     );
-                    const isAlreadyImported = products.some(
-                      (p) =>
-                        p.sku === item.sku ||
-                        p.title.toLowerCase().trim() === item.name.toLowerCase().trim()
-                    );
+                    const isAlreadyImported =
+                      existingHhcIndex.hhcIds.has(item.id) ||
+                      existingHhcIndex.skus.has(item.sku) ||
+                      existingHhcIndex.titles.has(item.name.toLowerCase().trim());
                     const isChecked = selectedHhcProductIds.includes(item.id);
 
                     return (
@@ -4208,9 +4315,11 @@ export default function AdminPage() {
             TAB 5D: HHC STOCK & PRICE SYNCHRONIZATION
         =========================================== */}
         {activeTab === "hhc-sync" && (() => {
-          const totalSyncPages = Math.max(1, Math.ceil(products.length / syncPageSize));
+          const syncSource = hhcSyncResults.length > 0 ? hhcSyncResults : products;
+          const totalSyncCount = hhcSyncResults.length > 0 ? hhcSyncResults.length : (catalogCounts.totals.total || products.length);
+          const totalSyncPages = Math.max(1, Math.ceil(syncSource.length / syncPageSize));
           const currentSyncPage = Math.min(syncPage, totalSyncPages);
-          const pagedSyncProducts = products.slice(
+          const pagedSyncProducts = syncSource.slice(
             (currentSyncPage - 1) * syncPageSize,
             currentSyncPage * syncPageSize
           );
@@ -4225,7 +4334,7 @@ export default function AdminPage() {
                     <span>HHC Stock & Price Synchronization Engine</span>
                   </h2>
                   <p className="text-xs text-slate-500 mt-0.5">
-                    Syncing prevents ad budget waste on Facebook and TikTok by automatically flagging warehouse out-of-stock items.
+                    Live-syncs physical warehouse stock and wholesale prices across all HHC-linked products directly to Supabase.
                   </p>
                 </div>
 
@@ -4245,20 +4354,28 @@ export default function AdminPage() {
             <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
               <div className="bg-white p-4 rounded-2xl border border-slate-200 shadow-xs">
                 <span className="text-[10px] font-bold text-slate-400 uppercase">Total Catalog Items</span>
-                <p className="text-xl font-black text-slate-900 mt-1">{products.length}</p>
+                <p className="text-xl font-black text-slate-900 mt-1">{totalSyncCount.toLocaleString()}</p>
                 <p className="text-xs text-slate-500 mt-0.5">Active items in your Abrish Mart catalog</p>
               </div>
 
               <div className="bg-white p-4 rounded-2xl border border-slate-200 shadow-xs">
                 <span className="text-[10px] font-bold text-slate-400 uppercase">Warehouse Status</span>
-                <p className="text-xl font-black text-emerald-700 mt-1">100% In Stock</p>
+                <p className="text-xl font-black text-emerald-700 mt-1">
+                  {hhcSyncResults.length > 0
+                    ? `${hhcSyncResults.filter((r) => r.hhcStock > 0).length} In Stock`
+                    : `${Math.max(0, totalSyncCount - catalogCounts.totals.lowStock)} Healthy`}
+                </p>
                 <p className="text-xs text-slate-500 mt-0.5">Karachi, Lahore & Faisalabad Hubs</p>
               </div>
 
               <div className="bg-white p-4 rounded-2xl border border-slate-200 shadow-xs">
-                <span className="text-[10px] font-bold text-slate-400 uppercase">Ad Budget Security</span>
-                <p className="text-xl font-black text-blue-700 mt-1">Protected</p>
-                <p className="text-xs text-slate-500 mt-0.5">Zero dead clicks from out-of-stock items</p>
+                <span className="text-[10px] font-bold text-slate-400 uppercase">Low / Out of Stock</span>
+                <p className="text-xl font-black text-blue-700 mt-1">
+                  {hhcSyncResults.length > 0
+                    ? `${hhcSyncResults.filter((r) => r.hhcStock <= 0).length} Out of Stock`
+                    : `${catalogCounts.totals.lowStock} Low Stock`}
+                </p>
+                <p className="text-xs text-slate-500 mt-0.5">Click Sync above for live HHC check</p>
               </div>
             </div>
 
@@ -4287,35 +4404,58 @@ export default function AdminPage() {
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-slate-100 font-medium">
-                    {pagedSyncProducts.map((p) => {
-                      const wholesale = Math.round(p.price * 0.65);
-                      const margin = p.price - wholesale;
+                    {pagedSyncProducts.map((row: any) => {
+                      const isSyncRow = "productId" in row;
+                      const title = isSyncRow ? row.productTitle : row.title;
+                      const sku = isSyncRow ? `HHC-${row.productId}` : (row.sku || `SKU-${row.id}`);
+                      const salePrice = isSyncRow ? row.currentSalePrice : row.price;
+                      const wholesale = isSyncRow
+                        ? row.wholesalePrice
+                        : (row.wholesale_price || Math.round(salePrice * 0.65));
+                      const margin = salePrice - wholesale;
+                      const stockVal = isSyncRow ? row.hhcStock : (row.stock ?? 0);
+                      const rowStatus = isSyncRow
+                        ? row.status
+                        : stockVal > 10
+                        ? "In Stock"
+                        : stockVal > 0
+                        ? "Low Stock"
+                        : "Out of Stock";
+
                       return (
-                        <tr key={p.id} className="hover:bg-slate-50 transition">
+                        <tr key={isSyncRow ? row.productId : row.id} className="hover:bg-slate-50 transition">
                           <td className="p-3.5 font-bold text-slate-900 max-w-xs truncate">
-                            {p.title}
+                            {title}
                           </td>
                           <td className="p-3.5 font-mono text-[11px] text-slate-500">
-                            {p.sku || `SKU-${p.id}`}
+                            {sku}
                           </td>
                           <td className="p-3.5 font-mono text-slate-600">
                             Rs. {wholesale.toLocaleString()}
                           </td>
                           <td className="p-3.5 font-black text-slate-900">
-                            Rs. {p.price.toLocaleString()}
+                            Rs. {salePrice.toLocaleString()}
                           </td>
                           <td className="p-3.5 font-bold text-emerald-600">
                             +Rs. {margin.toLocaleString()}
                           </td>
                           <td className="p-3.5">
-                            <span className="bg-emerald-50 text-emerald-700 text-[10px] font-bold px-2 py-0.5 rounded-full border border-emerald-100">
-                              {p.stock || 45} units available
+                            <span
+                              className={`text-[10px] font-bold px-2 py-0.5 rounded-full border ${
+                                stockVal > 10
+                                  ? "bg-emerald-50 text-emerald-700 border-emerald-100"
+                                  : stockVal > 0
+                                  ? "bg-amber-50 text-amber-700 border-amber-100"
+                                  : "bg-rose-50 text-rose-700 border-rose-100"
+                              }`}
+                            >
+                              {stockVal} units available
                             </span>
                           </td>
                           <td className="p-3.5 text-right">
                             <span className="inline-flex items-center gap-1 text-[10px] font-bold text-emerald-700">
                               <Check className="w-3.5 h-3.5" />
-                              Synced
+                              {rowStatus}
                             </span>
                           </td>
                         </tr>
@@ -4342,7 +4482,7 @@ export default function AdminPage() {
                   <div className="flex flex-wrap items-center justify-between gap-3 p-4 bg-white border-t border-slate-100 text-xs">
                     <span className="text-slate-500 font-medium text-[11px]">
                       Showing {(currentSyncPage - 1) * syncPageSize + 1} to{" "}
-                      {Math.min(currentSyncPage * syncPageSize, products.length)} of {products.length} catalog items (Page {currentSyncPage} of {totalSyncPages})
+                      {Math.min(currentSyncPage * syncPageSize, syncSource.length)} of {syncSource.length.toLocaleString()} items (Page {currentSyncPage} of {totalSyncPages})
                     </span>
                     <div className="flex items-center gap-1.5">
                       <button
@@ -5710,7 +5850,15 @@ export default function AdminPage() {
 
             <div className="flex items-center justify-between text-xs py-2 px-3 bg-slate-50 rounded-xl">
               <span className="font-bold text-slate-700">
-                <span className="text-rose-600 font-black">{bulkDeleteTargetIds.length}</span> of {products.length} products marked to delete
+                {bulkDeleteTargetIds.includes("__ALL_CATALOG__") ? (
+                  <>
+                    <span className="text-rose-600 font-black">ALL {(catalogCounts.totals.total || productsTotal).toLocaleString()}</span> catalog products marked to delete
+                  </>
+                ) : (
+                  <>
+                    <span className="text-rose-600 font-black">{bulkDeleteTargetIds.length}</span> of {products.length} products marked to delete
+                  </>
+                )}
               </span>
               <div className="flex items-center gap-2">
                 <button
@@ -5750,7 +5898,9 @@ export default function AdminPage() {
                           if (e.target.checked) {
                             setBulkDeleteTargetIds((prev) => [...prev, idStr]);
                           } else {
-                            setBulkDeleteTargetIds((prev) => prev.filter((id) => id !== idStr));
+                            setBulkDeleteTargetIds((prev) =>
+                              prev.filter((id) => id !== idStr && id !== "__ALL_CATALOG__")
+                            );
                           }
                         }}
                         className="rounded text-rose-600 focus:ring-rose-500 w-4 h-4 cursor-pointer"
@@ -5803,7 +5953,11 @@ export default function AdminPage() {
                 className="px-5 py-2.5 bg-rose-600 hover:bg-rose-700 disabled:opacity-50 text-white font-extrabold text-xs rounded-xl shadow-md shadow-rose-600/20 flex items-center gap-1.5 transition cursor-pointer"
               >
                 <Trash2 className="w-4 h-4" />
-                <span>Confirm Delete ({bulkDeleteTargetIds.length} Products)</span>
+                <span>
+                  {bulkDeleteTargetIds.includes("__ALL_CATALOG__")
+                    ? `Confirm Delete ALL (${(catalogCounts.totals.total || productsTotal).toLocaleString()} Products)`
+                    : `Confirm Delete (${bulkDeleteTargetIds.length} Products)`}
+                </span>
               </button>
             </div>
           </div>
