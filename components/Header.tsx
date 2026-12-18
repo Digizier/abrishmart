@@ -116,22 +116,22 @@ export default function Header({ onOpenCart, cartCount = 0 }: HeaderProps) {
   }, [mobileMenuOpen]);
 
   // Load and sync categories
-  const loadHeaderCategories = async () => {
+  const loadHeaderCategories = async (forceRefresh = false) => {
     try {
-      const cats = await getCategories();
+      const cats = await getCategories(forceRefresh);
       setCategories(cats);
-      if (cats.length > 0 && !activeHoverCategory) {
-        setActiveHoverCategory(cats[0]);
+      if (cats.length > 0) {
+        setActiveHoverCategory((prev) => (prev ? cats.find((c) => c.slug === prev.slug) || cats[0] : cats[0]));
       }
     } catch {}
   };
 
   useEffect(() => {
-    loadHeaderCategories();
+    loadHeaderCategories(false);
 
-    // Listen for admin category updates live
+    // Listen for admin category updates live (same tab + cross-tab)
     const handleUpdate = () => {
-      loadHeaderCategories();
+      loadHeaderCategories(true);
     };
 
     window.addEventListener("kb_categories_updated", handleUpdate);

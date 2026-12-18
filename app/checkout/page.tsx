@@ -42,17 +42,33 @@ export default function CheckoutPage() {
   const [siteSettings, setSiteSettings] = useState<SiteSettings>(getStoredSettings());
 
   useEffect(() => {
-    getSiteSettings().then((s) => setSiteSettings(s));
+    getSiteSettings().then((s) => {
+      setSiteSettings(s);
+      if (s.cod_enabled === false) setPaymentMethod("easypaisa");
+    });
 
     const handleSettingsUpdate = (e: Event) => {
       const customEvent = e as CustomEvent<SiteSettings>;
-      if (customEvent.detail) setSiteSettings(customEvent.detail);
-      else getSiteSettings().then((s) => setSiteSettings(s));
+      if (customEvent.detail) {
+        setSiteSettings(customEvent.detail);
+        if (customEvent.detail.cod_enabled === false) {
+          setPaymentMethod((prev) => (prev === "cod" ? "easypaisa" : prev));
+        }
+      } else {
+        getSiteSettings(true).then((s) => {
+          setSiteSettings(s);
+          if (s.cod_enabled === false) {
+            setPaymentMethod((prev) => (prev === "cod" ? "easypaisa" : prev));
+          }
+        });
+      }
     };
 
     window.addEventListener("kb_settings_updated", handleSettingsUpdate);
     return () => window.removeEventListener("kb_settings_updated", handleSettingsUpdate);
   }, []);
+
+  const codEnabled = siteSettings?.cod_enabled !== false;
 
   const subtotal = cart.reduce((sum, item) => sum + item.price * item.quantity, 0);
   const freeShippingThreshold = siteSettings?.free_shipping_threshold ?? 2500;
@@ -161,8 +177,12 @@ export default function CheckoutPage() {
         {/* Left: Customer Information & Delivery Form */}
         <div className="lg:col-span-7 bg-white rounded-2xl p-6 sm:p-8 border border-slate-200 shadow-sm space-y-6">
           <div>
-            <h2 className="text-lg sm:text-xl font-black text-slate-900">Delivery Information</h2>
-            <p className="text-xs text-slate-500">Provide your shipping address for Cash on Delivery parcel dispatch.</p>
+              <h2 className="text-lg sm:text-xl font-black text-slate-900">Delivery Information</h2>
+              <p className="text-xs text-slate-500">
+                {codEnabled
+                  ? "Provide your shipping address for Cash on Delivery parcel dispatch."
+                  : "Provide your shipping address and select EasyPaisa or Raast transfer."}
+              </p>
           </div>
 
           {errorMessage && (
@@ -267,22 +287,29 @@ export default function CheckoutPage() {
             {/* Payment Method Accordion */}
             <div className="pt-4 border-t border-slate-100 space-y-3">
               <h3 className="text-xs font-extrabold uppercase tracking-wider text-slate-800">Select Payment Method</h3>
+              {!codEnabled && (
+                <div className="p-2.5 rounded-xl bg-amber-50 border border-amber-200 text-amber-800 text-[11px] font-semibold">
+                  Cash on Delivery (COD) is currently disabled. Please pay via EasyPaisa or Raast transfer.
+                </div>
+              )}
               <div className="space-y-2">
-                <label className={`flex items-center gap-3 p-3 rounded-xl border cursor-pointer transition ${
-                  paymentMethod === "cod" ? "border-brand-pink bg-brand-softPink" : "border-slate-200 hover:bg-slate-50"
-                }`}>
-                  <input
-                    type="radio"
-                    name="payment"
-                    checked={paymentMethod === "cod"}
-                    onChange={() => setPaymentMethod("cod")}
-                    className="text-brand-pink focus:ring-brand-pink"
-                  />
-                  <div>
-                    <p className="text-xs font-bold text-slate-900">Cash on Delivery (COD)</p>
-                    <p className="text-[11px] text-slate-500">Pay cash directly to courier at your doorstep.</p>
-                  </div>
-                </label>
+                {codEnabled && (
+                  <label className={`flex items-center gap-3 p-3 rounded-xl border cursor-pointer transition ${
+                    paymentMethod === "cod" ? "border-brand-pink bg-brand-softPink" : "border-slate-200 hover:bg-slate-50"
+                  }`}>
+                    <input
+                      type="radio"
+                      name="payment"
+                      checked={paymentMethod === "cod"}
+                      onChange={() => setPaymentMethod("cod")}
+                      className="text-brand-pink focus:ring-brand-pink"
+                    />
+                    <div>
+                      <p className="text-xs font-bold text-slate-900">Cash on Delivery (COD)</p>
+                      <p className="text-[11px] text-slate-500">Pay cash directly to courier at your doorstep.</p>
+                    </div>
+                  </label>
+                )}
 
                 <label className={`flex items-center gap-3 p-3.5 rounded-xl border cursor-pointer transition ${
                   paymentMethod === "easypaisa" ? "border-brand-pink bg-brand-softPink" : "border-slate-200 hover:bg-slate-50"
@@ -300,7 +327,8 @@ export default function CheckoutPage() {
                       <span>EasyPaisa (Advance Transfer)</span>
                     </p>
                     <p className="text-[11px] text-slate-600 font-medium mt-0.5">
-                      Account Title: <strong className="text-slate-900">syed usman hassan</strong> | Number: <strong className="text-slate-900 font-mono">03452086160</strong>
+                      Account Title: <strong className="text-slate-900">{siteSettings?.easypaisa_title || "Usman Shah"}</strong> | Number:{" "}
+                      <strong className="text-slate-900 font-mono">{siteSettings?.easypaisa_number || "03452086160"}</strong>
                     </p>
                   </div>
                 </label>
@@ -321,7 +349,8 @@ export default function CheckoutPage() {
                       <span>Raast ID (Instant Bank / Wallet Transfer)</span>
                     </p>
                     <p className="text-[11px] text-slate-600 font-medium mt-0.5">
-                      Account Title: <strong className="text-slate-900">syed usman hassan</strong> | Raast ID: <strong className="text-slate-900 font-mono">03452086160</strong>
+                      Account Title: <strong className="text-slate-900">{siteSettings?.jazzcash_title || "Usman Shah"}</strong> | Raast ID:{" "}
+                      <strong className="text-slate-900 font-mono">{siteSettings?.jazzcash_number || siteSettings?.phone || "03452086160"}</strong>
                     </p>
                   </div>
                 </label>

@@ -891,7 +891,8 @@ export const INITIAL_SETTINGS: SiteSettings = {
 };
 
 // ==========================================
-// FAST IN-MEMORY + SESSION CACHE (Protects Supabase & Cloudflare Free Limits)
+// FAST IN-MEMORY CACHE + CROSS-TAB REAL-TIME SYNC
+// (Protects Supabase & Cloudflare Free Limits WITHOUT stale data on refresh)
 // ==========================================
 interface CacheEntry<T> {
   value: T;
@@ -900,35 +901,58 @@ interface CacheEntry<T> {
 
 const memoryCache = new Map<string, CacheEntry<any>>();
 const inFlightCache = new Map<string, Promise<any>>();
+let syncListenerInitialized = false;
+
+function ensureCrossTabSyncInitialized(): void {
+  if (syncListenerInitialized || typeof window === "undefined") return;
+  syncListenerInitialized = true;
+
+  // Clean up any legacy sessionStorage SWR entries from earlier builds
+  try {
+    for (let i = sessionStorage.length - 1; i >= 0; i--) {
+      const sk = sessionStorage.key(i);
+      if (sk && sk.startsWith("abm_swr_")) sessionStorage.removeItem(sk);
+    }
+  } catch {}
+
+  const applyRemoteInvalidation = (eventName?: string, prefixes?: string[], detail?: any) => {
+    clearPublicCaches(prefixes);
+    if (eventName) {
+      window.dispatchEvent(new CustomEvent(eventName, detail !== undefined ? { detail } : undefined));
+    }
+  };
+
+  try {
+    if ("BroadcastChannel" in window) {
+      const ch = new BroadcastChannel("abm_realtime_sync");
+      ch.onmessage = (ev) => {
+        const msg = ev.data || {};
+        applyRemoteInvalidation(msg.eventName, msg.prefixes, msg.detail);
+      };
+    }
+  } catch {}
+
+  window.addEventListener("storage", (ev) => {
+    if (ev.key === "abm_sync_ping" && ev.newValue) {
+      try {
+        const msg = JSON.parse(ev.newValue);
+        applyRemoteInvalidation(msg.eventName, msg.prefixes, msg.detail);
+      } catch {}
+    }
+  });
+}
 
 function getCachedValue<T>(key: string): T | null {
+  ensureCrossTabSyncInitialized();
   const mem = memoryCache.get(key);
   if (mem && mem.expiresAt > Date.now()) {
     return mem.value as T;
   }
-  if (typeof window !== "undefined") {
-    try {
-      const raw = sessionStorage.getItem(`abm_swr_${key}`);
-      if (raw) {
-        const parsed = JSON.parse(raw) as CacheEntry<T>;
-        if (parsed && parsed.expiresAt > Date.now()) {
-          memoryCache.set(key, parsed);
-          return parsed.value;
-        }
-      }
-    } catch {}
-  }
   return null;
 }
 
-function setCachedValue<T>(key: string, value: T, ttlMs: number = 90000): void {
-  const entry: CacheEntry<T> = { value, expiresAt: Date.now() + ttlMs };
-  memoryCache.set(key, entry);
-  if (typeof window !== "undefined") {
-    try {
-      sessionStorage.setItem(`abm_swr_${key}`, JSON.stringify(entry));
-    } catch {}
-  }
+function setCachedValue<T>(key: string, value: T, ttlMs: number = 30000): void {
+  memoryCache.set(key, { value, expiresAt: Date.now() + ttlMs });
 }
 
 async function dedupeCached<T>(key: string, ttlMs: number, fetcher: () => Promise<T>): Promise<T> {
@@ -960,18 +984,25 @@ export function clearPublicCaches(prefixes?: string[]): void {
       memoryCache.delete(k);
     }
   }
-  if (typeof window !== "undefined") {
-    try {
-      for (let i = sessionStorage.length - 1; i >= 0; i--) {
-        const sk = sessionStorage.key(i);
-        if (!sk || !sk.startsWith("abm_swr_")) continue;
-        const cleanKey = sk.slice("abm_swr_".length);
-        if (!prefixes || prefixes.some((p) => cleanKey.startsWith(p))) {
-          sessionStorage.removeItem(sk);
-        }
-      }
-    } catch {}
-  }
+}
+
+function broadcastCacheSync(eventName: string, prefixes: string[], detail?: any): void {
+  clearPublicCaches(prefixes);
+  if (typeof window === "undefined") return;
+
+  window.dispatchEvent(new CustomEvent(eventName, detail !== undefined ? { detail } : undefined));
+
+  const payload = { eventName, prefixes, detail, ts: Date.now() };
+  try {
+    if ("BroadcastChannel" in window) {
+      const ch = new BroadcastChannel("abm_realtime_sync");
+      ch.postMessage(payload);
+      ch.close();
+    }
+  } catch {}
+  try {
+    localStorage.setItem("abm_sync_ping", JSON.stringify(payload));
+  } catch {}
 }
 
 // ==========================================
@@ -1723,7 +1754,6 @@ export function setStoredSettings(settings: SiteSettings): void {
   if (typeof window === "undefined") return;
   try {
     localStorage.setItem("abm_stored_settings", JSON.stringify(settings));
-    window.dispatchEvent(new CustomEvent("kb_settings_updated", { detail: settings }));
   } catch {}
 }
 
@@ -1733,7 +1763,7 @@ export async function getSiteSettings(forceRefresh = false): Promise<SiteSetting
     if (cached) return cached;
   }
 
-  return dedupeCached("site_settings", 120000, async () => {
+  return dedupeCached("site_settings", 30000, async () => {
     const local = getStoredSettings();
     try {
       const { data, error } = await supabase.from("store_settings").select("*").eq("id", 1).maybeSingle();
@@ -1741,6 +1771,7 @@ export async function getSiteSettings(forceRefresh = false): Promise<SiteSetting
         const merged: SiteSettings = {
           ...local,
           ...data,
+          cod_enabled: data.cod_enabled !== undefined ? Boolean(data.cod_enabled) : (local.cod_enabled ?? true),
           whatsapp_order_enabled:
             data.whatsapp_order_enabled !== undefined ? Boolean(data.whatsapp_order_enabled) : (local.whatsapp_order_enabled ?? true),
         };
@@ -1859,11 +1890,7 @@ export async function adminSaveBanner(banner: Partial<Banner>): Promise<{ succes
       banners.push(cleanBanner);
     }
     setStoredBanners(banners);
-    clearPublicCaches(["banners_"]);
-
-    if (typeof window !== "undefined") {
-      window.dispatchEvent(new CustomEvent("kb_banners_updated", { detail: banners }));
-    }
+    broadcastCacheSync("kb_banners_updated", ["banners_"], banners);
 
     return { success: true, banner: cleanBanner };
   } catch (err: unknown) {
@@ -1881,11 +1908,7 @@ export async function adminDeleteBanner(id: string | number): Promise<{ success:
     addToDeletedSet("abm_deleted_banners", targetId);
     const banners = getStoredBanners().filter((b) => String(b.id) !== targetId);
     setStoredBanners(banners);
-    clearPublicCaches(["banners_"]);
-
-    if (typeof window !== "undefined") {
-      window.dispatchEvent(new CustomEvent("kb_banners_updated", { detail: banners }));
-    }
+    broadcastCacheSync("kb_banners_updated", ["banners_"], banners);
 
     return { success: true };
   } catch (err: unknown) {
@@ -2006,7 +2029,7 @@ export async function adminSaveCoupon(coupon: Partial<Coupon>): Promise<{ succes
       coupons.unshift(cleanCoupon);
     }
     setStoredCoupons(coupons);
-    clearPublicCaches(["coupons"]);
+    broadcastCacheSync("kb_coupons_updated", ["coupons"], coupons);
 
     return { success: true, coupon: cleanCoupon };
   } catch (err: unknown) {
@@ -2022,7 +2045,7 @@ export async function adminDeleteCoupon(id: string | number): Promise<{ success:
 
     const coupons = getStoredCoupons().filter((c) => String(c.id) !== String(id));
     setStoredCoupons(coupons);
-    clearPublicCaches(["coupons"]);
+    broadcastCacheSync("kb_coupons_updated", ["coupons"], coupons);
 
     return { success: true };
   } catch (err: unknown) {
@@ -2139,10 +2162,7 @@ export async function adminSaveProduct(product: Partial<Product>): Promise<{ suc
       return { success: false, error: error.message };
     }
 
-    clearPublicCaches(["category_counts", "homepage_shelves", `product_${dbRow.slug}`]);
-    if (typeof window !== "undefined") {
-      window.dispatchEvent(new CustomEvent("kb_products_updated"));
-    }
+    broadcastCacheSync("kb_products_updated", ["category_counts", "homepage_shelves", `product_${dbRow.slug}`]);
     return { success: true };
   } catch (err: unknown) {
     const msg = err instanceof Error ? err.message : "Save failed";
@@ -2201,10 +2221,7 @@ export async function adminBatchSaveProducts(
   }
 
   if (imported > 0) {
-    clearPublicCaches(["category_counts", "homepage_shelves"]);
-    if (typeof window !== "undefined") {
-      window.dispatchEvent(new CustomEvent("kb_products_updated"));
-    }
+    broadcastCacheSync("kb_products_updated", ["category_counts", "homepage_shelves"]);
   }
 
   return {
@@ -2244,10 +2261,7 @@ export async function adminUpdateProductsStockAndCost(
   }
 
   if (updated > 0) {
-    clearPublicCaches(["homepage_shelves", "category_counts", "product_"]);
-    if (typeof window !== "undefined") {
-      window.dispatchEvent(new CustomEvent("kb_products_updated"));
-    }
+    broadcastCacheSync("kb_products_updated", ["homepage_shelves", "category_counts", "product_"]);
   }
   return { updated, failed };
 }
@@ -2263,10 +2277,7 @@ export async function adminDeleteProduct(id: string | number): Promise<{ success
       if (slugErr) return { success: false, error: slugErr.message };
     }
 
-    clearPublicCaches(["category_counts", "homepage_shelves", "product_"]);
-    if (typeof window !== "undefined") {
-      window.dispatchEvent(new CustomEvent("kb_products_updated"));
-    }
+    broadcastCacheSync("kb_products_updated", ["category_counts", "homepage_shelves", "product_"]);
     return { success: true };
   } catch (err: unknown) {
     const msg = err instanceof Error ? err.message : "Delete failed";
@@ -2289,10 +2300,7 @@ export async function adminDeleteAllProducts(productIds?: (string | number)[]): 
       if (error) return { success: false, error: error.message };
     }
 
-    clearPublicCaches(["category_counts", "homepage_shelves", "product_"]);
-    if (typeof window !== "undefined") {
-      window.dispatchEvent(new CustomEvent("kb_products_updated"));
-    }
+    broadcastCacheSync("kb_products_updated", ["category_counts", "homepage_shelves", "product_"]);
     return { success: true };
   } catch (err: unknown) {
     const msg = err instanceof Error ? err.message : "Bulk delete failed";
@@ -2348,11 +2356,7 @@ export async function adminSaveCategory(category: Partial<Category>): Promise<{ 
     if (error) return { success: false, error: error.message };
 
     setStoredCategories(normalizedRows as Category[]);
-    clearPublicCaches(["categories", "homepage_shelves"]);
-
-    if (typeof window !== "undefined") {
-      window.dispatchEvent(new CustomEvent("kb_categories_updated"));
-    }
+    broadcastCacheSync("kb_categories_updated", ["categories", "homepage_shelves"]);
     return { success: true };
   } catch (err: unknown) {
     const msg = err instanceof Error ? err.message : "Save category failed";
@@ -2380,11 +2384,7 @@ export async function adminReorderCategories(
     if (error) return { success: false, error: error.message };
 
     setStoredCategories(rows as Category[]);
-    clearPublicCaches(["categories", "homepage_shelves"]);
-
-    if (typeof window !== "undefined") {
-      window.dispatchEvent(new CustomEvent("kb_categories_updated"));
-    }
+    broadcastCacheSync("kb_categories_updated", ["categories", "homepage_shelves"]);
     return { success: true };
   } catch (err: unknown) {
     const msg = err instanceof Error ? err.message : "Reorder failed";
@@ -2399,11 +2399,7 @@ export async function adminDeleteCategory(id: string | number): Promise<{ succes
 
     const cats = getStoredCategories().filter((c) => String(c.id) !== String(id) && c.slug !== String(id));
     setStoredCategories(cats);
-    clearPublicCaches(["categories", "homepage_shelves"]);
-
-    if (typeof window !== "undefined") {
-      window.dispatchEvent(new CustomEvent("kb_categories_updated"));
-    }
+    broadcastCacheSync("kb_categories_updated", ["categories", "homepage_shelves"]);
     return { success: true };
   } catch (err: unknown) {
     const msg = err instanceof Error ? err.message : "Delete category failed";
@@ -2441,10 +2437,7 @@ export async function adminAddSubcategory(
 
     parentCat.subcategories = updatedSubs;
     setStoredCategories(cats);
-    clearPublicCaches(["categories"]);
-    if (typeof window !== "undefined") {
-      window.dispatchEvent(new CustomEvent("kb_categories_updated"));
-    }
+    broadcastCacheSync("kb_categories_updated", ["categories"]);
     return { success: true };
   } catch (err: unknown) {
     const msg = err instanceof Error ? err.message : "Failed to add subcategory";
@@ -2483,10 +2476,7 @@ export async function adminAddChildSubcategory(
 
     parentCat.subcategories = updatedSubs;
     setStoredCategories(cats);
-    clearPublicCaches(["categories"]);
-    if (typeof window !== "undefined") {
-      window.dispatchEvent(new CustomEvent("kb_categories_updated"));
-    }
+    broadcastCacheSync("kb_categories_updated", ["categories"]);
     return { success: true };
   } catch (err: unknown) {
     const msg = err instanceof Error ? err.message : "Failed to add nested child subcategory";
@@ -2513,10 +2503,7 @@ export async function adminDeleteSubcategory(
 
     parentCat.subcategories = updatedSubs;
     setStoredCategories(cats);
-    clearPublicCaches(["categories"]);
-    if (typeof window !== "undefined") {
-      window.dispatchEvent(new CustomEvent("kb_categories_updated"));
-    }
+    broadcastCacheSync("kb_categories_updated", ["categories"]);
     return { success: true };
   } catch (err: unknown) {
     const msg = err instanceof Error ? err.message : "Failed to delete subcategory";
@@ -2656,11 +2643,7 @@ export async function adminSaveSettings(settings: Partial<SiteSettings>): Promis
     }
 
     setStoredSettings(updated);
-    clearPublicCaches(["site_settings"]);
-
-    if (typeof window !== "undefined") {
-      window.dispatchEvent(new CustomEvent("kb_settings_updated", { detail: updated }));
-    }
+    broadcastCacheSync("kb_settings_updated", ["site_settings"], updated);
     return { success: true };
   } catch (err: unknown) {
     const msg = err instanceof Error ? err.message : "Save settings failed";

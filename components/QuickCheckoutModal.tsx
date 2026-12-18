@@ -54,6 +54,7 @@ export default function QuickCheckoutModal({
   const [city, setCity] = useState("Lahore");
   const [address, setAddress] = useState("");
   const [orderNotes, setOrderNotes] = useState("");
+  const [paymentMethod, setPaymentMethod] = useState<"cod" | "easypaisa" | "raast">("cod");
 
   // Coupon states
   const [couponCode, setCouponCode] = useState("");
@@ -66,17 +67,36 @@ export default function QuickCheckoutModal({
   const [siteSettings, setSiteSettings] = useState<SiteSettings>(getStoredSettings());
 
   useEffect(() => {
-    getSiteSettings().then((s) => setSiteSettings(s));
+    getSiteSettings().then((s) => {
+      setSiteSettings(s);
+      if (s.cod_enabled === false) setPaymentMethod("easypaisa");
+    });
 
     const handleSettingsUpdate = (e: Event) => {
       const customEvent = e as CustomEvent<SiteSettings>;
-      if (customEvent.detail) setSiteSettings(customEvent.detail);
-      else getSiteSettings().then((s) => setSiteSettings(s));
+      if (customEvent.detail) {
+        setSiteSettings(customEvent.detail);
+        if (customEvent.detail.cod_enabled === false) setPaymentMethod("easypaisa");
+      } else {
+        getSiteSettings(true).then((s) => {
+          setSiteSettings(s);
+          if (s.cod_enabled === false) setPaymentMethod("easypaisa");
+        });
+      }
     };
 
     window.addEventListener("kb_settings_updated", handleSettingsUpdate);
     return () => window.removeEventListener("kb_settings_updated", handleSettingsUpdate);
   }, []);
+
+  const codEnabled = siteSettings?.cod_enabled !== false;
+  useEffect(() => {
+    if (!codEnabled && paymentMethod === "cod") {
+      setPaymentMethod("easypaisa");
+    } else if (codEnabled && paymentMethod !== "cod") {
+      // Keep user's selection if COD is enabled, or default to COD when reopened
+    }
+  }, [codEnabled, paymentMethod]);
 
   const subtotal = product.price * quantity;
 
@@ -173,7 +193,7 @@ export default function QuickCheckoutModal({
       discount,
       discount_code: (discount > 0 || freeShippingCoupon) ? (appliedCoupon || couponCode.trim().toUpperCase()) : undefined,
       total_amount: totalPayable,
-      payment_method: "cod",
+      payment_method: codEnabled ? paymentMethod : (paymentMethod === "cod" ? "easypaisa" : paymentMethod),
       payment_status: "pending",
       status: "Pending",
       order_notes: orderNotes.trim(),
@@ -196,7 +216,9 @@ export default function QuickCheckoutModal({
         <div className="flex items-center justify-between px-5 py-3.5 bg-gradient-to-r from-brand-pink to-rose-600 text-white shrink-0">
           <div className="flex items-center gap-2">
             <ShieldCheck className="w-5 h-5 text-brand-yellow" />
-            <h3 className="text-sm font-bold tracking-tight">Quick Checkout — Cash on Delivery</h3>
+            <h3 className="text-sm font-bold tracking-tight">
+              {codEnabled ? "Quick Checkout — Cash on Delivery" : "Quick Checkout — Advance Payment"}
+            </h3>
           </div>
           <button
             type="button"
@@ -403,6 +425,47 @@ export default function QuickCheckoutModal({
               />
             </div>
 
+            {!codEnabled && (
+              <div className="p-3 rounded-xl bg-amber-50 border border-amber-200 space-y-2 text-xs">
+                <p className="font-bold text-amber-900">
+                  Advance Payment Required (COD is currently disabled)
+                </p>
+                <div className="grid grid-cols-2 gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setPaymentMethod("easypaisa")}
+                    className={`p-2 rounded-lg border text-left font-bold transition ${
+                      paymentMethod === "easypaisa"
+                        ? "border-brand-pink bg-white text-brand-pink"
+                        : "border-amber-200 bg-white/70 text-slate-700"
+                    }`}
+                  >
+                    EasyPaisa
+                    <span className="block text-[10px] font-mono text-slate-500 font-normal">
+                      {siteSettings?.easypaisa_number || "03452086160"}
+                    </span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setPaymentMethod("raast")}
+                    className={`p-2 rounded-lg border text-left font-bold transition ${
+                      paymentMethod === "raast"
+                        ? "border-brand-pink bg-white text-brand-pink"
+                        : "border-amber-200 bg-white/70 text-slate-700"
+                    }`}
+                  >
+                    Raast ID
+                    <span className="block text-[10px] font-mono text-slate-500 font-normal">
+                      {siteSettings?.jazzcash_number || siteSettings?.phone || "03452086160"}
+                    </span>
+                  </button>
+                </div>
+                <p className="text-[11px] text-amber-800">
+                  Account Title: <strong>{siteSettings?.easypaisa_title || "Usman Shah"}</strong>
+                </p>
+              </div>
+            )}
+
             {/* Submit Action */}
             <button
               type="submit"
@@ -414,7 +477,10 @@ export default function QuickCheckoutModal({
               ) : (
                 <>
                   <CheckCircle2 className="w-4 h-4" />
-                  <span>CONFIRM ORDER (Rs. {totalPayable.toLocaleString()} COD)</span>
+                  <span>
+                    CONFIRM ORDER (Rs. {totalPayable.toLocaleString()}{" "}
+                    {codEnabled ? "COD" : paymentMethod === "raast" ? "Raast" : "EasyPaisa"})
+                  </span>
                 </>
               )}
             </button>

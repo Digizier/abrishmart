@@ -24,18 +24,18 @@ export default function HomePage() {
   const [loading, setLoading] = useState(true);
 
   useEffect(() => {
-    async function loadHomeData(isInitial = false) {
+    async function loadHomeData(isInitial = false, forceRefresh = false) {
       if (isInitial) setLoading(true);
       try {
         // 6,000+ scalable fetch: loads banners, categories, 12 flash deals, counts, and per-category shelves (max 12 each)
         const [fetchedBanners, fetchedCategories, dealsRes, countsRes] = await Promise.all([
-          getBanners(),
-          getCategories(),
+          getBanners(false, forceRefresh),
+          getCategories(forceRefresh),
           getProducts({ flashDeals: true, limit: 12, countMode: "none" }),
-          getCategoryProductCounts(),
+          getCategoryProductCounts(forceRefresh),
         ]);
 
-        const grouped = await getHomepageShelves(fetchedCategories, 12);
+        const grouped = await getHomepageShelves(fetchedCategories, 12, forceRefresh);
 
         setBanners(fetchedBanners);
         setCategories(fetchedCategories);
@@ -65,11 +65,11 @@ export default function HomePage() {
       }
     }
 
-    loadHomeData(true);
+    loadHomeData(true, false);
 
-    // Listen for product or category updates from admin live
+    // Listen for product, category, or banner updates live (same tab + cross-tab)
     const handleUpdate = () => {
-      loadHomeData(false); // Silent background revalidation - never unmounts or flashes skeleton
+      loadHomeData(false, true); // Silent background revalidation with forceRefresh
     };
     window.addEventListener("kb_products_updated", handleUpdate);
     window.addEventListener("kb_categories_updated", handleUpdate);

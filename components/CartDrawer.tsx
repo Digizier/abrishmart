@@ -37,7 +37,7 @@ export default function CartDrawer({
     const handleSettingsUpdate = (e: Event) => {
       const customEvent = e as CustomEvent<SiteSettings>;
       if (customEvent.detail) setSiteSettings(customEvent.detail);
-      else getSiteSettings().then((s) => setSiteSettings(s));
+      else getSiteSettings(true).then((s) => setSiteSettings(s));
     };
 
     window.addEventListener("kb_settings_updated", handleSettingsUpdate);
@@ -274,7 +274,9 @@ export default function CartDrawer({
                 onClick={onProceedToCheckout}
                 className="w-full bg-brand-pink hover:bg-brand-pinkHover text-white font-extrabold text-sm py-3 px-4 rounded-xl shadow-lg shadow-brand-pink/25 flex items-center justify-center gap-2 transition active:scale-[0.99]"
               >
-                <span>ORDER NOW — CASH ON DELIVERY</span>
+                <span>
+                  {siteSettings?.cod_enabled !== false ? "ORDER NOW — CASH ON DELIVERY" : "PROCEED TO CHECKOUT"}
+                </span>
                 <ArrowRight className="w-4 h-4" />
               </button>
             </div>

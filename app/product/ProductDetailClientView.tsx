@@ -184,6 +184,7 @@ export default function ProductDetailClientView({ slug }: { slug: string }) {
   const intlWa = rawWa.startsWith("92") ? rawWa : rawWa.startsWith("0") ? `92${rawWa.slice(1)}` : `92${rawWa}`;
   const displayWa = siteSettings?.whatsapp || siteSettings?.phone || "0345-2086160";
   const whatsappOrderEnabled = siteSettings?.whatsapp_order_enabled !== false;
+  const codEnabled = siteSettings?.cod_enabled !== false;
 
   const handleWhatsAppOrder = () => {
     const totalAmount = (product.price * quantity).toLocaleString();
@@ -420,7 +421,7 @@ export default function ProductDetailClientView({ slug }: { slug: string }) {
               className="w-full bg-gradient-to-r from-brand-pink to-rose-600 hover:from-brand-pinkHover hover:to-rose-700 text-white font-black text-sm py-3.5 px-6 rounded-2xl shadow-lg shadow-brand-pink/25 flex items-center justify-center gap-2 transition active:scale-[0.99]"
             >
               <Zap className="w-5 h-5 fill-brand-yellow text-brand-yellow" />
-              <span>ORDER NOW — CASH ON DELIVERY</span>
+              <span>{codEnabled ? "ORDER NOW — CASH ON DELIVERY" : "ORDER NOW — ADVANCE PAYMENT"}</span>
             </button>
 
             {/* 3. Secondary: Add to Cart Button */}
@@ -438,7 +439,7 @@ export default function ProductDetailClientView({ slug }: { slug: string }) {
           <div className="bg-slate-50 rounded-2xl p-4 border border-slate-200/80 grid grid-cols-2 gap-3 text-xs">
             <div className="flex items-center gap-2 text-slate-700">
               <Truck className="w-4 h-4 text-brand-pink shrink-0" />
-              <span>Cash on Delivery</span>
+              <span>{codEnabled ? "Cash on Delivery" : "Advance Payment (EasyPaisa / Raast)"}</span>
             </div>
             <div className="flex items-center gap-2 text-slate-700">
               <ShieldCheck className="w-4 h-4 text-emerald-600 shrink-0" />

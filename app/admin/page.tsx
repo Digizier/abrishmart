@@ -4960,11 +4960,19 @@ export default function AdminPage() {
                     </div>
                     <button
                       type="button"
-                      onClick={() =>
-                        setSettings((s) =>
-                          s ? { ...s, whatsapp_order_enabled: !(s.whatsapp_order_enabled !== false) } : s
-                        )
-                      }
+                      onClick={async () => {
+                        if (!settings) return;
+                        const nextVal = !(settings.whatsapp_order_enabled !== false);
+                        const updated = { ...settings, whatsapp_order_enabled: nextVal };
+                        setSettings(updated);
+                        const res = await adminSaveSettings({ whatsapp_order_enabled: nextVal });
+                        if (res.success) {
+                          showToast(`✅ WhatsApp Order Button ${nextVal ? "ENABLED" : "DISABLED"} & synced live!`);
+                        } else {
+                          setSettings(settings);
+                          showToast(`❌ ${res.error || "Failed to update setting"}`);
+                        }
+                      }}
                       className={`px-3.5 py-1.5 rounded-full text-[11px] font-black transition shrink-0 cursor-pointer ${
                         settings?.whatsapp_order_enabled !== false
                           ? "bg-emerald-600 text-white shadow-xs"
@@ -4984,11 +4992,19 @@ export default function AdminPage() {
                     </div>
                     <button
                       type="button"
-                      onClick={() =>
-                        setSettings((s) =>
-                          s ? { ...s, cod_enabled: !(s.cod_enabled !== false) } : s
-                        )
-                      }
+                      onClick={async () => {
+                        if (!settings) return;
+                        const nextVal = !(settings.cod_enabled !== false);
+                        const updated = { ...settings, cod_enabled: nextVal };
+                        setSettings(updated);
+                        const res = await adminSaveSettings({ cod_enabled: nextVal });
+                        if (res.success) {
+                          showToast(`✅ Cash on Delivery (COD) ${nextVal ? "ENABLED" : "DISABLED"} & synced live!`);
+                        } else {
+                          setSettings(settings);
+                          showToast(`❌ ${res.error || "Failed to update setting"}`);
+                        }
+                      }}
                       className={`px-3.5 py-1.5 rounded-full text-[11px] font-black transition shrink-0 cursor-pointer ${
                         settings?.cod_enabled !== false
                           ? "bg-brand-pink text-white shadow-xs"
