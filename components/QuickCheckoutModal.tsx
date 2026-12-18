@@ -57,7 +57,9 @@ export default function QuickCheckoutModal({
 
   // Coupon states
   const [couponCode, setCouponCode] = useState("");
+  const [appliedCoupon, setAppliedCoupon] = useState("");
   const [discount, setDiscount] = useState(0);
+  const [freeShippingCoupon, setFreeShippingCoupon] = useState(false);
   const [couponMessage, setCouponMessage] = useState("");
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [errorMessage, setErrorMessage] = useState("");
@@ -76,13 +78,31 @@ export default function QuickCheckoutModal({
     return () => window.removeEventListener("kb_settings_updated", handleSettingsUpdate);
   }, []);
 
+  const subtotal = product.price * quantity;
+
+  // Keep coupon discount synced if user changes quantity
+  useEffect(() => {
+    if (!appliedCoupon) return;
+    validateCoupon(appliedCoupon, subtotal).then((res) => {
+      if (res.valid) {
+        setDiscount(res.discountAmount);
+        setFreeShippingCoupon(res.freeShipping);
+        setCouponMessage(res.message);
+      } else {
+        setDiscount(0);
+        setFreeShippingCoupon(false);
+        setAppliedCoupon("");
+        setCouponMessage(`❌ ${res.message}`);
+      }
+    });
+  }, [subtotal, appliedCoupon]);
+
   if (!isOpen) return null;
 
   // Dynamic Calculation based on database settings
-  const subtotal = product.price * quantity;
   const freeShippingThreshold = siteSettings?.free_shipping_threshold ?? 2500;
   const baseDelivery = siteSettings?.delivery_charge ?? 200;
-  const deliveryCharges = subtotal >= freeShippingThreshold ? 0 : baseDelivery;
+  const deliveryCharges = freeShippingCoupon || subtotal >= freeShippingThreshold ? 0 : baseDelivery;
   const totalPayable = Math.max(0, subtotal + deliveryCharges - discount);
 
   // Apply Promo Coupon
@@ -93,10 +113,14 @@ export default function QuickCheckoutModal({
 
     const res = await validateCoupon(cleanCode, subtotal);
     if (res.valid) {
+      setAppliedCoupon(res.coupon?.code || cleanCode);
       setDiscount(res.discountAmount);
+      setFreeShippingCoupon(res.freeShipping);
       setCouponMessage(res.message);
     } else {
+      setAppliedCoupon("");
       setDiscount(0);
+      setFreeShippingCoupon(false);
       setCouponMessage(`❌ ${res.message}`);
     }
   };
@@ -147,7 +171,7 @@ export default function QuickCheckoutModal({
       subtotal,
       delivery_charges: deliveryCharges,
       discount,
-      discount_code: discount > 0 ? couponCode.trim().toUpperCase() : undefined,
+      discount_code: (discount > 0 || freeShippingCoupon) ? (appliedCoupon || couponCode.trim().toUpperCase()) : undefined,
       total_amount: totalPayable,
       payment_method: "cod",
       payment_status: "pending",

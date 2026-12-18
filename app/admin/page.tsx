@@ -59,6 +59,7 @@ import {
   adminDeleteProduct,
   adminDeleteAllProducts,
   adminSaveCategory,
+  adminReorderCategories,
   adminDeleteCategory,
   adminAddSubcategory,
   adminAddChildSubcategory,
@@ -403,12 +404,12 @@ export default function AdminPage() {
           offset: (productPage - 1) * productPageSize,
           limit: productPageSize,
         }),
-        getCategoryProductCounts(),
+        getCategoryProductCounts(true),
         getExistingHhcProductIndex(),
-        getCategories(),
-        getBanners(true),
-        getSiteSettings(),
-        getCoupons(),
+        getCategories(true),
+        getBanners(true, true),
+        getSiteSettings(true),
+        getCoupons(true),
         getOrders(),
       ]);
 
@@ -1252,22 +1253,21 @@ export default function AdminPage() {
     const { url, error } = await compressAndUploadImage(file, "abrishmart-media");
     setUploadingImage(false);
 
-    if (error) {
-      showToast(`⚠️ Upload note: ${error}`);
+    if (error || !url) {
+      showToast(`❌ Upload error: ${error || "Could not upload image"}`);
+      return;
     }
 
-    if (url) {
-      if (isCategory) {
-        setEditingCategory((prev) => ({ ...(prev || {}), image_url: url }));
-      } else {
-        setEditingProduct((prev) => ({
-          ...(prev || {}),
-          thumbnail_url: url,
-          gallery_urls: [url, ...(prev?.gallery_urls || [])],
-        }));
-      }
-      showToast("✅ Image compressed to WebP and uploaded!");
+    if (isCategory) {
+      setEditingCategory((prev) => ({ ...(prev || {}), image_url: url }));
+    } else {
+      setEditingProduct((prev) => ({
+        ...(prev || {}),
+        thumbnail_url: url,
+        gallery_urls: [url, ...(prev?.gallery_urls || [])],
+      }));
     }
+    showToast("✅ Image compressed to WebP and uploaded!");
   };
 
   // Multiple Gallery Upload with WebP auto-compression
@@ -1277,11 +1277,13 @@ export default function AdminPage() {
 
     setGalleryUploading(true);
     const uploadedUrls: string[] = [];
+    let lastError = "";
 
     for (let i = 0; i < files.length; i++) {
       const file = files[i];
-      const { url } = await compressAndUploadImage(file, "product-galleries");
+      const { url, error } = await compressAndUploadImage(file, "product-galleries");
       if (url) uploadedUrls.push(url);
+      else if (error) lastError = error;
     }
 
     setGalleryUploading(false);
@@ -1297,6 +1299,8 @@ export default function AdminPage() {
         };
       });
       showToast(`✅ Added ${uploadedUrls.length} image(s) to product gallery!`);
+    } else if (lastError) {
+      showToast(`❌ Gallery upload failed: ${lastError}`);
     }
   };
 
@@ -1475,6 +1479,8 @@ export default function AdminPage() {
       discount_type: editingCoupon.discount_type || "fixed",
       discount_value: Number(editingCoupon.discount_value) || 0,
       min_spend: Number(editingCoupon.min_spend) || 0,
+      max_spend: Number(editingCoupon.max_spend) || 0,
+      max_discount: Number(editingCoupon.max_discount) || 0,
       free_shipping: Boolean(editingCoupon.free_shipping),
       is_active: editingCoupon.is_active ?? true,
     });
@@ -1486,6 +1492,25 @@ export default function AdminPage() {
       loadData(false);
     } else {
       showToast(`❌ Error: ${res.error || "Save failed"}`);
+    }
+  };
+
+  // Move category up/down or jump to sequence position (1, 2, 3...)
+  const handleMoveCategorySequence = async (catId: string | number, newPosition: number) => {
+    const idx = categories.findIndex((c) => String(c.id) === String(catId));
+    if (idx < 0) return;
+    const bounded = Math.max(1, Math.min(categories.length, newPosition));
+    const reordered = [...categories];
+    const [moved] = reordered.splice(idx, 1);
+    reordered.splice(bounded - 1, 0, moved);
+    setCategories(reordered.map((c, i) => ({ ...c, sort_order: i + 1 })));
+    const res = await adminReorderCategories(reordered);
+    if (res.success) {
+      showToast(`✅ "${moved.name}" moved to position #${bounded}!`);
+      loadData(true);
+    } else {
+      showToast(`❌ Sequence error: ${res.error}`);
+      loadData(true);
     }
   };
 
@@ -1502,16 +1527,19 @@ export default function AdminPage() {
           .toLowerCase()
           .replace(/[^a-z0-9]+/g, "-")
           .replace(/^-|-$/g, ""),
-      image_url: editingCategory.image_url || "/images/banners/hero-banner.png",
+      image_url: editingCategory.image_url || "/images/categories/kitchen.webp",
+      sort_order: Math.max(1, Number(editingCategory.sort_order) || categories.length + 1),
       show_on_homepage: editingCategory.show_on_homepage ?? true,
     };
 
     const res = await adminSaveCategory(payload);
     if (res.success) {
-      showToast("✅ Category saved!");
+      showToast(`✅ Category saved at sequence #${payload.sort_order}!`);
       setCategoryModalOpen(false);
       setEditingCategory(null);
       loadData(false);
+    } else {
+      showToast(`❌ Error: ${res.error || "Category save failed"}`);
     }
   };
 
@@ -2368,14 +2396,14 @@ export default function AdminPage() {
             </div>
 
             <div className="grid grid-cols-1 lg:grid-cols-2 gap-5">
-              {categories.map((cat) => (
+              {categories.map((cat, idx) => (
                 <div
                   key={cat.id}
                   className="bg-white rounded-2xl border border-slate-200 shadow-sm overflow-hidden flex flex-col justify-between"
                 >
                   {/* Category Header */}
-                  <div className="p-4 bg-slate-50 border-b border-slate-100 flex items-center justify-between gap-3">
-                    <div className="flex items-center gap-3">
+                  <div className="p-4 bg-slate-50 border-b border-slate-100 flex flex-wrap items-center justify-between gap-3">
+                    <div className="flex items-center gap-3 min-w-0">
                       <div className="relative w-14 h-14 rounded-xl overflow-hidden bg-white shrink-0 border border-slate-200 shadow-sm">
                         <Image
                           src={cat.image_url || "/images/banners/hero-banner.png"}
@@ -2385,28 +2413,62 @@ export default function AdminPage() {
                           className="object-cover"
                           unoptimized
                         />
+                        <span className="absolute top-0.5 left-0.5 bg-slate-900/90 text-white text-[9px] font-black px-1.5 py-0.5 rounded-md">
+                          #{cat.sort_order || idx + 1}
+                        </span>
                       </div>
-                      <div>
-                        <div className="flex items-center gap-2">
-                          <h4 className="text-sm font-extrabold text-slate-900">{cat.name}</h4>
+                      <div className="min-w-0">
+                        <div className="flex items-center gap-2 flex-wrap">
+                          <h4 className="text-sm font-extrabold text-slate-900 truncate">{cat.name}</h4>
                           {cat.show_on_homepage && (
                             <span className="text-[9px] bg-brand-softPink text-brand-pink font-bold px-1.5 py-0.5 rounded">
                               Top Marquee
                             </span>
                           )}
                         </div>
-                        <p className="text-[11px] text-slate-400 font-mono">/{cat.slug}</p>
+                        <p className="text-[11px] text-slate-400 font-mono truncate">/{cat.slug}</p>
                         <p className="text-[10px] text-slate-500 font-medium mt-0.5">
-                          {cat.subcategories?.length || 0} Subcategories &bull; Level 1 Department
+                          {cat.subcategories?.length || 0} Subcategories &bull; Seq #{cat.sort_order || idx + 1}
                         </p>
                       </div>
                     </div>
 
-                    <div className="flex items-center gap-1">
+                    <div className="flex items-center gap-1 shrink-0">
+                      {/* Sequence Number Quick Selector */}
+                      <select
+                        value={idx + 1}
+                        onChange={(e) => handleMoveCategorySequence(cat.id, Number(e.target.value))}
+                        title="Set Top Sequence Number (1 = First on Homepage)"
+                        className="bg-white border border-slate-300 rounded-lg px-2 py-1 text-[11px] font-black text-slate-800 focus:outline-none focus:ring-1 focus:ring-brand-pink cursor-pointer"
+                      >
+                        {categories.map((_, posIdx) => (
+                          <option key={posIdx + 1} value={posIdx + 1}>
+                            #{posIdx + 1}
+                          </option>
+                        ))}
+                      </select>
+                      <button
+                        type="button"
+                        disabled={idx === 0}
+                        onClick={() => handleMoveCategorySequence(cat.id, idx)}
+                        className="px-1.5 py-1 text-xs font-black text-slate-600 hover:text-brand-pink rounded-lg hover:bg-slate-200 disabled:opacity-30 transition"
+                        title="Move Up"
+                      >
+                        ↑
+                      </button>
+                      <button
+                        type="button"
+                        disabled={idx === categories.length - 1}
+                        onClick={() => handleMoveCategorySequence(cat.id, idx + 2)}
+                        className="px-1.5 py-1 text-xs font-black text-slate-600 hover:text-brand-pink rounded-lg hover:bg-slate-200 disabled:opacity-30 transition"
+                        title="Move Down"
+                      >
+                        ↓
+                      </button>
                       <button
                         type="button"
                         onClick={() => {
-                          setEditingCategory(cat);
+                          setEditingCategory({ ...cat, sort_order: cat.sort_order || idx + 1 });
                           setCategoryModalOpen(true);
                         }}
                         className="p-1.5 text-slate-600 hover:text-brand-pink rounded-lg hover:bg-slate-200 transition"
@@ -2900,22 +2962,27 @@ export default function AdminPage() {
                     onChange={async (e) => {
                       const file = e.target.files?.[0];
                       if (!file) return;
-                      showToast("Compressing banner image to WebP...");
-                      const { url } = await compressAndUploadImage(file, "abrishmart-media");
-                      if (url) {
-                        const res = await adminSaveBanner({
-                          title: file.name.replace(/\.[^/.]+$/, "").replace(/[-_]/g, " "),
-                          image_url: url,
-                          link_url: "/shop",
-                          is_active: true,
-                          sort_order: banners.length + 1,
-                        });
-                        if (res.success) {
-                          showToast("✅ Banner added to homepage slider!");
-                          loadData(false);
-                        } else {
-                          showToast("❌ Failed to save banner.");
-                        }
+                      setUploadingImage(true);
+                      showToast("⏳ Compressing & uploading banner to Supabase...");
+                      const { url, error } = await compressAndUploadImage(file, "abrishmart-media", 1600);
+                      setUploadingImage(false);
+                      e.target.value = "";
+                      if (error || !url) {
+                        showToast(`❌ Banner upload failed: ${error || "Could not upload"}`);
+                        return;
+                      }
+                      const res = await adminSaveBanner({
+                        title: file.name.replace(/\.[^/.]+$/, "").replace(/[-_]/g, " "),
+                        image_url: url,
+                        link_url: "/shop",
+                        is_active: true,
+                        sort_order: banners.length + 1,
+                      });
+                      if (res.success) {
+                        showToast("✅ Banner uploaded & added to homepage slider!");
+                        loadData(false);
+                      } else {
+                        showToast(`❌ Failed to save banner: ${res.error || "DB error"}`);
                       }
                     }}
                     className="hidden"
@@ -3070,6 +3137,8 @@ export default function AdminPage() {
                     discount_type: "fixed",
                     discount_value: 200,
                     min_spend: 1500,
+                    max_spend: 0,
+                    max_discount: 0,
                     free_shipping: false,
                     is_active: true,
                   });
@@ -3116,7 +3185,7 @@ export default function AdminPage() {
                         <th className="py-3 px-4">Coupon Code</th>
                         <th className="py-3 px-4">Discount Type</th>
                         <th className="py-3 px-4">Discount Value</th>
-                        <th className="py-3 px-4">Min Spend</th>
+                        <th className="py-3 px-4">Min / Max Order</th>
                         <th className="py-3 px-4">Free Shipping</th>
                         <th className="py-3 px-4">Status</th>
                         <th className="py-3 px-4 text-right">Actions</th>
@@ -3134,10 +3203,20 @@ export default function AdminPage() {
                             {cpn.discount_type === "percentage" ? "Percentage (%)" : "Fixed Amount (PKR)"}
                           </td>
                           <td className="py-3 px-4 font-bold text-emerald-600">
-                            {cpn.discount_type === "percentage" ? `${cpn.discount_value}% OFF` : `Rs. ${cpn.discount_value} OFF`}
+                            <div>
+                              {cpn.discount_type === "percentage" ? `${cpn.discount_value}% OFF` : `Rs. ${cpn.discount_value} OFF`}
+                            </div>
+                            {cpn.max_discount && cpn.max_discount > 0 ? (
+                              <span className="text-[10px] text-slate-500 font-medium">
+                                Max cap: Rs. {cpn.max_discount.toLocaleString()}
+                              </span>
+                            ) : null}
                           </td>
                           <td className="py-3 px-4 text-slate-600">
-                            {cpn.min_spend > 0 ? `Rs. ${cpn.min_spend.toLocaleString()}` : "No Minimum"}
+                            <div>Min: {cpn.min_spend > 0 ? `Rs. ${cpn.min_spend.toLocaleString()}` : "None"}</div>
+                            <div className="text-[10px] text-slate-400">
+                              Max: {cpn.max_spend && cpn.max_spend > 0 ? `Rs. ${cpn.max_spend.toLocaleString()}` : "Unlimited"}
+                            </div>
                           </td>
                           <td className="py-3 px-4">
                             {cpn.free_shipping ? (
@@ -4812,8 +4891,12 @@ export default function AdminPage() {
               onSubmit={async (e) => {
                 e.preventDefault();
                 if (settings) {
-                  await adminSaveSettings(settings);
-                  showToast("✅ Store settings updated across website!");
+                  const res = await adminSaveSettings(settings);
+                  if (res.success) {
+                    showToast("✅ Store settings updated across website!");
+                  } else {
+                    showToast(`❌ Error saving settings: ${res.error}`);
+                  }
                 }
               }}
               className="space-y-4 text-xs"
@@ -4861,6 +4944,60 @@ export default function AdminPage() {
                     }
                     className="w-full bg-slate-50 border border-slate-300 rounded-xl px-3 py-2 text-slate-900"
                   />
+                </div>
+              </div>
+
+              {/* Order Channels Toggle (WhatsApp Order Enable/Disable & COD) */}
+              <div className="pt-4 border-t border-slate-200 space-y-3">
+                <h4 className="font-bold text-slate-800 text-xs">Order Channels & Storefront Features</h4>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <div className="flex items-center justify-between gap-3 p-3.5 rounded-xl border border-slate-200 bg-slate-50">
+                    <div>
+                      <p className="font-bold text-slate-900">WhatsApp Direct Order Button</p>
+                      <p className="text-[11px] text-slate-500 mt-0.5">
+                        Show or hide the green &ldquo;WhatsApp Order Now&rdquo; button on product pages.
+                      </p>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setSettings((s) =>
+                          s ? { ...s, whatsapp_order_enabled: !(s.whatsapp_order_enabled !== false) } : s
+                        )
+                      }
+                      className={`px-3.5 py-1.5 rounded-full text-[11px] font-black transition shrink-0 cursor-pointer ${
+                        settings?.whatsapp_order_enabled !== false
+                          ? "bg-emerald-600 text-white shadow-xs"
+                          : "bg-slate-300 text-slate-700"
+                      }`}
+                    >
+                      {settings?.whatsapp_order_enabled !== false ? "ENABLED" : "DISABLED"}
+                    </button>
+                  </div>
+
+                  <div className="flex items-center justify-between gap-3 p-3.5 rounded-xl border border-slate-200 bg-slate-50">
+                    <div>
+                      <p className="font-bold text-slate-900">Cash on Delivery (COD)</p>
+                      <p className="text-[11px] text-slate-500 mt-0.5">
+                        Allow customers to place COD orders via website checkout.
+                      </p>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setSettings((s) =>
+                          s ? { ...s, cod_enabled: !(s.cod_enabled !== false) } : s
+                        )
+                      }
+                      className={`px-3.5 py-1.5 rounded-full text-[11px] font-black transition shrink-0 cursor-pointer ${
+                        settings?.cod_enabled !== false
+                          ? "bg-brand-pink text-white shadow-xs"
+                          : "bg-slate-300 text-slate-700"
+                      }`}
+                    >
+                      {settings?.cod_enabled !== false ? "ENABLED" : "DISABLED"}
+                    </button>
+                  </div>
                 </div>
               </div>
 
@@ -5343,25 +5480,65 @@ export default function AdminPage() {
             </h3>
 
             <form onSubmit={handleSaveCategory} className="space-y-3 text-xs">
-              <div>
-                <label className="block font-semibold text-slate-700 mb-1">Category Name *</label>
-                <input
-                  type="text"
-                  required
-                  value={editingCategory?.name || ""}
-                  onChange={(e) => setEditingCategory((c) => ({ ...(c || {}), name: e.target.value }))}
-                  placeholder="e.g. Bridal Silk & Nightwear"
-                  className="w-full bg-slate-50 border border-slate-300 rounded-xl px-3 py-2 text-slate-900"
-                />
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                <div className="sm:col-span-2">
+                  <label className="block font-semibold text-slate-700 mb-1">Category Name *</label>
+                  <input
+                    type="text"
+                    required
+                    value={editingCategory?.name || ""}
+                    onChange={(e) => setEditingCategory((c) => ({ ...(c || {}), name: e.target.value }))}
+                    placeholder="e.g. Bridal Silk & Nightwear"
+                    className="w-full bg-slate-50 border border-slate-300 rounded-xl px-3 py-2 text-slate-900"
+                  />
+                </div>
+                <div>
+                  <label className="block font-semibold text-slate-700 mb-1">Sequence # *</label>
+                  <input
+                    type="number"
+                    min={1}
+                    required
+                    value={editingCategory?.sort_order ?? categories.length + 1}
+                    onChange={(e) =>
+                      setEditingCategory((c) => ({
+                        ...(c || {}),
+                        sort_order: Math.max(1, Number(e.target.value) || 1),
+                      }))
+                    }
+                    className="w-full bg-slate-50 border border-slate-300 rounded-xl px-3 py-2 text-slate-900 font-black"
+                  />
+                </div>
               </div>
+              <p className="text-[10px] text-slate-400 -mt-1.5">
+                Sequence #1 appears first on Homepage, Top Marquee &amp; Navigation (1, 2, 3, 4, 5, 6...).
+              </p>
 
-              <div>
-                <label className="block font-semibold text-slate-700 mb-1">Upload Category Icon / Image</label>
+              <div className="space-y-2">
+                <label className="block font-semibold text-slate-700">Category Icon / Image</label>
+                {editingCategory?.image_url && (
+                  <div className="relative w-16 h-16 rounded-xl overflow-hidden border border-slate-200 bg-slate-50">
+                    <Image
+                      src={editingCategory.image_url}
+                      alt="Category preview"
+                      fill
+                      sizes="64px"
+                      className="object-cover"
+                      unoptimized
+                    />
+                  </div>
+                )}
                 <input
                   type="file"
                   accept="image/*"
                   onChange={(e) => handleImageUpload(e, true)}
                   className="w-full text-xs text-slate-600 file:mr-2 file:py-1 file:px-3 file:rounded-lg file:border-0 file:text-xs file:font-semibold file:bg-brand-pink file:text-white"
+                />
+                <input
+                  type="text"
+                  value={editingCategory?.image_url || ""}
+                  onChange={(e) => setEditingCategory((c) => ({ ...(c || {}), image_url: e.target.value }))}
+                  placeholder="Or paste image URL (/images/categories/...)"
+                  className="w-full bg-slate-50 border border-slate-300 rounded-xl px-3 py-1.5 text-slate-700 text-[11px]"
                 />
               </div>
 
@@ -5424,14 +5601,38 @@ export default function AdminPage() {
               </div>
 
               <div>
-                <label className="block font-semibold text-slate-700 mb-1">Target Click URL</label>
+                <label className="block font-semibold text-slate-700 mb-1">
+                  Target Redirect URL (Website Page or External Website)
+                </label>
                 <input
                   type="text"
-                  value={editingBanner?.link_url || "/shop"}
+                  value={editingBanner?.link_url ?? "/shop"}
                   onChange={(e) => setEditingBanner((b) => ({ ...(b || {}), link_url: e.target.value }))}
-                  placeholder="/shop, /flash-deals, or /category/?slug=..."
-                  className="w-full bg-slate-50 border border-slate-300 rounded-xl px-3 py-2 text-slate-900"
+                  placeholder="/shop, /flash-deals, /category/?slug=kitchen, or https://example.com"
+                  className="w-full bg-slate-50 border border-slate-300 rounded-xl px-3 py-2 text-slate-900 font-mono text-[11px]"
                 />
+                <div className="flex flex-wrap items-center gap-1.5 mt-1.5">
+                  <span className="text-[10px] text-slate-400">Quick links:</span>
+                  {[
+                    { label: "All Shop", val: "/shop" },
+                    { label: "Flash Deals", val: "/flash-deals" },
+                    { label: "External URL", val: "https://" },
+                  ].map((preset) => (
+                    <button
+                      key={preset.label}
+                      type="button"
+                      onClick={() => setEditingBanner((b) => ({ ...(b || {}), link_url: preset.val }))}
+                      className="px-2 py-0.5 rounded-md bg-slate-100 hover:bg-brand-softPink hover:text-brand-pink text-[10px] font-bold text-slate-600 transition"
+                    >
+                      {preset.label}
+                    </button>
+                  ))}
+                </div>
+                <p className="text-[10px] text-slate-400 mt-1">
+                  {/^(https?:\/\/|[a-z0-9.-]+\.[a-z]{2,})/i.test((editingBanner?.link_url || "").trim())
+                    ? "🌐 External website URL detected — banner click will redirect & open in a new tab."
+                    : "🏠 Internal store page — banner click will navigate inside Abrish Mart."}
+                </p>
               </div>
 
               <div>
@@ -5455,12 +5656,16 @@ export default function AdminPage() {
                       onChange={async (e) => {
                         const file = e.target.files?.[0];
                         if (!file) return;
-                        showToast("Compressing banner image to WebP...");
-                        const { url } = await compressAndUploadImage(file, "abrishmart-media");
-                        if (url) {
-                          setEditingBanner((b) => ({ ...(b || {}), image_url: url }));
-                          showToast("Image uploaded successfully!");
+                        setUploadingImage(true);
+                        showToast("⏳ Compressing & uploading banner image...");
+                        const { url, error } = await compressAndUploadImage(file, "abrishmart-media", 1600);
+                        setUploadingImage(false);
+                        if (error || !url) {
+                          showToast(`❌ Banner upload failed: ${error || "Could not upload"}`);
+                          return;
                         }
+                        setEditingBanner((b) => ({ ...(b || {}), image_url: url }));
+                        showToast("✅ Banner image uploaded successfully!");
                       }}
                       className="w-full text-xs text-slate-600 file:mr-2 file:py-1 file:px-3 file:rounded-lg file:border-0 file:text-xs file:font-semibold file:bg-brand-pink file:text-white"
                     />
@@ -5469,7 +5674,7 @@ export default function AdminPage() {
                     type="text"
                     value={editingBanner?.image_url || ""}
                     onChange={(e) => setEditingBanner((b) => ({ ...(b || {}), image_url: e.target.value }))}
-                    placeholder="Or enter direct image URL (/images/banners/...)"
+                    placeholder="Or enter direct image URL (https://... or /images/banners/...)"
                     className="w-full bg-slate-50 border border-slate-300 rounded-xl px-3 py-1.5 text-slate-700 text-[11px]"
                   />
                 </div>
@@ -5510,9 +5715,10 @@ export default function AdminPage() {
                 </button>
                 <button
                   type="submit"
-                  className="px-5 py-2 bg-brand-pink hover:bg-brand-pinkHover text-white font-bold rounded-xl shadow"
+                  disabled={uploadingImage}
+                  className="px-5 py-2 bg-brand-pink hover:bg-brand-pinkHover disabled:opacity-50 text-white font-bold rounded-xl shadow"
                 >
-                  Save Banner
+                  {uploadingImage ? "Uploading..." : "Save Banner"}
                 </button>
               </div>
             </form>
@@ -5578,19 +5784,55 @@ export default function AdminPage() {
                 </div>
               </div>
 
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <label className="block font-semibold text-slate-700 mb-1">Minimum Order Amount (PKR)</label>
+                  <input
+                    type="number"
+                    min={0}
+                    value={editingCoupon?.min_spend ?? 1500}
+                    onChange={(e) =>
+                      setEditingCoupon((c) => ({ ...(c || {}), min_spend: Number(e.target.value) || 0 }))
+                    }
+                    placeholder="0 for no minimum"
+                    className="w-full bg-slate-50 border border-slate-300 rounded-xl px-3 py-2 text-slate-900"
+                  />
+                  <p className="text-[10px] text-slate-400 mt-0.5">Subtotal must reach this value.</p>
+                </div>
+
+                <div>
+                  <label className="block font-semibold text-slate-700 mb-1">Maximum Order Amount (PKR)</label>
+                  <input
+                    type="number"
+                    min={0}
+                    value={editingCoupon?.max_spend ?? 0}
+                    onChange={(e) =>
+                      setEditingCoupon((c) => ({ ...(c || {}), max_spend: Number(e.target.value) || 0 }))
+                    }
+                    placeholder="0 = Unlimited"
+                    className="w-full bg-slate-50 border border-slate-300 rounded-xl px-3 py-2 text-slate-900"
+                  />
+                  <p className="text-[10px] text-slate-400 mt-0.5">Coupon blocked above this (0 = Unlimited).</p>
+                </div>
+              </div>
+
               <div>
-                <label className="block font-semibold text-slate-700 mb-1">Minimum Order Amount (PKR)</label>
+                <label className="block font-semibold text-slate-700 mb-1">
+                  Maximum Discount Cap (PKR) — Optional
+                </label>
                 <input
                   type="number"
                   min={0}
-                  value={editingCoupon?.min_spend ?? 1500}
+                  value={editingCoupon?.max_discount ?? 0}
                   onChange={(e) =>
-                    setEditingCoupon((c) => ({ ...(c || {}), min_spend: Number(e.target.value) || 0 }))
+                    setEditingCoupon((c) => ({ ...(c || {}), max_discount: Number(e.target.value) || 0 }))
                   }
-                  placeholder="0 for no minimum"
+                  placeholder="0 = No discount cap"
                   className="w-full bg-slate-50 border border-slate-300 rounded-xl px-3 py-2 text-slate-900"
                 />
-                <p className="text-[10px] text-slate-400 mt-0.5">Customer cart subtotal must reach this value to use code.</p>
+                <p className="text-[10px] text-slate-400 mt-0.5">
+                  Caps % discount on big orders (e.g. Rs. 1,00,000 order gets max Rs. 1,000 off). 0 = No cap.
+                </p>
               </div>
 
               <div className="space-y-2 pt-1 border-t border-slate-100">

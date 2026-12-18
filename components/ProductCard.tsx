@@ -5,6 +5,7 @@ import Image from "next/image";
 import Link from "next/link";
 import { Star, ShoppingBag, Zap } from "lucide-react";
 import { Product } from "@/lib/types";
+import { prefetchProductBySlug } from "@/lib/db";
 
 interface ProductCardProps {
   product: Product;
@@ -38,16 +39,25 @@ export default function ProductCard({ product, onQuickOrder, onAddToCart }: Prod
       {/* Product Image Link */}
       <Link
         href={`/product/?slug=${encodeURIComponent(product.slug)}`}
-        className="relative aspect-square w-full bg-slate-50 overflow-hidden block"
+        onMouseEnter={() => prefetchProductBySlug(product.slug)}
+        onTouchStart={() => prefetchProductBySlug(product.slug)}
+        className="relative aspect-square w-full bg-slate-100 overflow-hidden block"
       >
         <Image
-          src={product.thumbnail_url}
+          src={product.thumbnail_url || "/images/banners/hero-banner.png"}
           alt={product.title}
           fill
           sizes="(max-width: 640px) 50vw, (max-width: 1024px) 33vw, 25vw"
           className="object-cover group-hover:scale-105 transition duration-300"
           loading="lazy"
+          decoding="async"
           unoptimized
+          onError={(e) => {
+            const target = e.currentTarget as HTMLImageElement;
+            if (target && !target.src.includes("/images/banners/hero-banner.png")) {
+              target.src = "/images/banners/hero-banner.png";
+            }
+          }}
         />
       </Link>
 
@@ -69,7 +79,10 @@ export default function ProductCard({ product, onQuickOrder, onAddToCart }: Prod
           </div>
 
           {/* Product Title - Strict 2-line clamp */}
-          <Link href={`/product/?slug=${encodeURIComponent(product.slug)}`}>
+          <Link
+            href={`/product/?slug=${encodeURIComponent(product.slug)}`}
+            onMouseEnter={() => prefetchProductBySlug(product.slug)}
+          >
             <h3 className="text-xs sm:text-sm font-semibold text-slate-900 line-clamp-2 hover:text-brand-pink transition leading-snug">
               {product.title}
             </h3>

@@ -112,6 +112,7 @@ export interface SiteSettings {
   delivery_charge: number;
   free_shipping_threshold: number;
   cod_enabled: boolean;
+  whatsapp_order_enabled?: boolean;
   jazzcash_title: string;
   jazzcash_number: string;
   easypaisa_title: string;
@@ -129,6 +130,8 @@ export interface Coupon {
   discount_type: "fixed" | "percentage";
   discount_value: number;
   min_spend: number;
+  max_spend?: number;
+  max_discount?: number;
   free_shipping: boolean;
   is_active: boolean;
   created_at?: string;

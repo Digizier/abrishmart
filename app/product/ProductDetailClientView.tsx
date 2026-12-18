@@ -20,8 +20,8 @@ import {
   Check,
   Copy,
 } from "lucide-react";
-import { Product } from "@/lib/types";
-import { getProductBySlug, getProducts } from "@/lib/db";
+import { Product, SiteSettings } from "@/lib/types";
+import { getProductBySlug, getProducts, getSiteSettings, getStoredSettings } from "@/lib/db";
 import { useCart } from "@/context/CartContext";
 import ProductCard from "@/components/ProductCard";
 
@@ -78,28 +78,54 @@ export default function ProductDetailClientView({ slug }: { slug: string }) {
   const [quantity, setQuantity] = useState<number>(1);
   const [loading, setLoading] = useState(true);
   const [linkCopied, setLinkCopied] = useState(false);
+  const [siteSettings, setSiteSettings] = useState<SiteSettings>(getStoredSettings());
 
   useEffect(() => {
+    let cancelled = false;
+
     async function loadProduct() {
       setLoading(true);
-      const prod = await getProductBySlug(slug);
+      const [prod, setts] = await Promise.all([
+        getProductBySlug(slug),
+        getSiteSettings(),
+      ]);
+      if (cancelled) return;
+
+      setSiteSettings(setts);
+
       if (prod) {
         setProduct(prod);
         setSelectedImage(prod.thumbnail_url);
-        if (prod.variations?.sizes?.length) {
-          setSelectedSize(prod.variations.sizes[0]);
-        }
-        if (prod.variations?.colors?.length) {
-          setSelectedColor(prod.variations.colors[0]);
-        }
+        setSelectedSize(prod.variations?.sizes?.[0] || "");
+        setSelectedColor(prod.variations?.colors?.[0] || "");
+        setLoading(false); // Render product details immediately without waiting for related items!
 
-        // Fetch related products from same category (up to 12 for 6-per-row desktop layout)
-        const rel = await getProducts({ category: prod.category_slug, limit: 12 });
-        setRelated(rel.products.filter((p) => p.slug !== prod.slug));
+        // Load related products asynchronously in background (no COUNT(*) overhead)
+        getProducts({ category: prod.category_slug, limit: 12, countMode: "none" })
+          .then((rel) => {
+            if (!cancelled) {
+              setRelated(rel.products.filter((p) => p.slug !== prod.slug));
+            }
+          })
+          .catch(() => {});
+      } else {
+        setProduct(null);
+        setLoading(false);
       }
-      setLoading(false);
     }
     loadProduct();
+
+    const handleSettingsUpdate = (e: Event) => {
+      const customEvent = e as CustomEvent<SiteSettings>;
+      if (customEvent.detail) setSiteSettings(customEvent.detail);
+      else getSiteSettings(true).then((s) => !cancelled && setSiteSettings(s));
+    };
+    window.addEventListener("kb_settings_updated", handleSettingsUpdate);
+
+    return () => {
+      cancelled = true;
+      window.removeEventListener("kb_settings_updated", handleSettingsUpdate);
+    };
   }, [slug]);
 
   if (loading) {
@@ -154,6 +180,11 @@ export default function ProductDetailClientView({ slug }: { slug: string }) {
     }
   };
 
+  const rawWa = (siteSettings?.whatsapp || siteSettings?.phone || "03452086160").replace(/[^0-9]/g, "");
+  const intlWa = rawWa.startsWith("92") ? rawWa : rawWa.startsWith("0") ? `92${rawWa.slice(1)}` : `92${rawWa}`;
+  const displayWa = siteSettings?.whatsapp || siteSettings?.phone || "0345-2086160";
+  const whatsappOrderEnabled = siteSettings?.whatsapp_order_enabled !== false;
+
   const handleWhatsAppOrder = () => {
     const totalAmount = (product.price * quantity).toLocaleString();
     const variantParts = [
@@ -163,7 +194,7 @@ export default function ProductDetailClientView({ slug }: { slug: string }) {
     const variantText = variantParts.length > 0 ? `\n🎨 *Selected Option:* ${variantParts.join(", ")}` : "";
 
     const msg =
-      `*Assalam-o-Alaikum Abrish Mart!* 🛍️\n` +
+      `*Assalam-o-Alaikum ${siteSettings?.store_name || "Abrish Mart"}!* 🛍️\n` +
       `I want to place an order via WhatsApp Cash on Delivery:\n\n` +
       `📦 *Product:* ${product.title}\n` +
       `🔢 *SKU/Code:* ${product.sku || product.id}\n` +
@@ -173,7 +204,7 @@ export default function ProductDetailClientView({ slug }: { slug: string }) {
       `🚚 *Payment Method:* Cash on Delivery (COD)\n` +
       `Please confirm my order and share estimated delivery time. JazakAllah!`;
 
-    window.open(`https://wa.me/923452086160?text=${encodeURIComponent(msg)}`, "_blank");
+    window.open(`https://wa.me/${intlWa}?text=${encodeURIComponent(msg)}`, "_blank");
   };
 
   return (
@@ -365,20 +396,22 @@ export default function ProductDetailClientView({ slug }: { slug: string }) {
             </span>
           </div>
 
-          {/* THREE PROMINENT BUTTONS: WHATSAPP ORDER NOW + QUICK ORDER + ADD TO CART */}
+          {/* PROMINENT ACTION BUTTONS: WHATSAPP ORDER NOW (TOGGLEABLE) + QUICK ORDER + ADD TO CART */}
           <div className="space-y-2.5 pt-2">
-            {/* 1. WHATSAPP ORDER NOW (Prominent Official Green) */}
-            <button
-              type="button"
-              onClick={handleWhatsAppOrder}
-              className="w-full bg-[#25D366] hover:bg-[#20ba5a] text-white font-black text-sm py-4 px-6 rounded-2xl shadow-xl shadow-[#25D366]/30 flex items-center justify-center gap-2.5 transition active:scale-[0.99] group"
-            >
-              <WhatsAppIcon className="w-5 h-5 fill-white shrink-0 group-hover:scale-110 transition-transform" />
-              <span className="tracking-wide">WHATSAPP ORDER NOW</span>
-              <span className="hidden sm:inline bg-black/20 text-white text-[10px] uppercase font-extrabold px-2 py-0.5 rounded-full ml-1">
-                Direct Chat
-              </span>
-            </button>
+            {/* 1. WHATSAPP ORDER NOW (Controlled by Admin Settings Toggle) */}
+            {whatsappOrderEnabled && (
+              <button
+                type="button"
+                onClick={handleWhatsAppOrder}
+                className="w-full bg-[#25D366] hover:bg-[#20ba5a] text-white font-black text-sm py-4 px-6 rounded-2xl shadow-xl shadow-[#25D366]/30 flex items-center justify-center gap-2.5 transition active:scale-[0.99] group"
+              >
+                <WhatsAppIcon className="w-5 h-5 fill-white shrink-0 group-hover:scale-110 transition-transform" />
+                <span className="tracking-wide">WHATSAPP ORDER NOW</span>
+                <span className="hidden sm:inline bg-black/20 text-white text-[10px] uppercase font-extrabold px-2 py-0.5 rounded-full ml-1">
+                  Direct Chat
+                </span>
+              </button>
+            )}
 
             {/* 2. Primary: Quick Checkout Button */}
             <button
@@ -417,7 +450,7 @@ export default function ProductDetailClientView({ slug }: { slug: string }) {
             </div>
             <div className="flex items-center gap-2 text-slate-700">
               <Phone className="w-4 h-4 text-sky-600 shrink-0" />
-              <span>WhatsApp: 0345-2086160</span>
+              <span>Helpline: {displayWa}</span>
             </div>
           </div>
 
@@ -571,7 +604,7 @@ export default function ProductDetailClientView({ slug }: { slug: string }) {
               <Phone className="w-5 h-5 text-sky-600 shrink-0" />
               <div className="text-xs">
                 <p className="font-bold text-slate-900">Dedicated Support</p>
-                <p className="text-[11px] text-slate-500">WhatsApp: 0345-2086160</p>
+                <p className="text-[11px] text-slate-500">Helpline: {displayWa}</p>
               </div>
             </div>
           </div>

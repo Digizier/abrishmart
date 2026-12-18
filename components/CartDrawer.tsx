@@ -5,7 +5,7 @@ import Image from "next/image";
 import Link from "next/link";
 import { X, Trash2, ShoppingBag, ArrowRight, Truck, Tag } from "lucide-react";
 import { OrderItem, SiteSettings } from "@/lib/types";
-import { getSiteSettings, getStoredSettings } from "@/lib/db";
+import { getSiteSettings, getStoredSettings, validateCoupon } from "@/lib/db";
 
 interface CartDrawerProps {
   isOpen: boolean;
@@ -26,7 +26,9 @@ export default function CartDrawer({
 }: CartDrawerProps) {
   const [couponCode, setCouponCode] = useState("");
   const [discount, setDiscount] = useState(0);
+  const [freeShippingCoupon, setFreeShippingCoupon] = useState(false);
   const [couponMsg, setCouponMsg] = useState("");
+  const [couponChecking, setCouponChecking] = useState(false);
   const [siteSettings, setSiteSettings] = useState<SiteSettings>(getStoredSettings());
 
   useEffect(() => {
@@ -42,28 +44,47 @@ export default function CartDrawer({
     return () => window.removeEventListener("kb_settings_updated", handleSettingsUpdate);
   }, []);
 
+  const subtotal = items.reduce((acc, item) => acc + item.price * item.quantity, 0);
+
+  // Re-validate coupon if cart subtotal changes so max_spend / min_spend / max_discount stay accurate
+  useEffect(() => {
+    if (!couponCode.trim() || discount === 0) return;
+    validateCoupon(couponCode.trim(), subtotal).then((res) => {
+      if (res.valid) {
+        setDiscount(res.discountAmount);
+        setFreeShippingCoupon(res.freeShipping);
+      } else {
+        setDiscount(0);
+        setFreeShippingCoupon(false);
+        setCouponMsg(`❌ ${res.message}`);
+      }
+    });
+  }, [subtotal]);
+
   if (!isOpen) return null;
 
-  const subtotal = items.reduce((acc, item) => acc + item.price * item.quantity, 0);
   const freeShippingThreshold = siteSettings?.free_shipping_threshold ?? 2500;
   const baseDeliveryCharge = siteSettings?.delivery_charge ?? 200;
-  const deliveryCharges = subtotal >= freeShippingThreshold || items.length === 0 ? 0 : baseDeliveryCharge;
+  const deliveryCharges = freeShippingCoupon || subtotal >= freeShippingThreshold || items.length === 0 ? 0 : baseDeliveryCharge;
   const remainingForFreeShipping = Math.max(0, freeShippingThreshold - subtotal);
   const progressPercent = Math.min(100, Math.round((subtotal / freeShippingThreshold) * 100));
   const grandTotal = Math.max(0, subtotal + deliveryCharges - discount);
 
-  const handleApplyCoupon = (e: React.FormEvent) => {
+  const handleApplyCoupon = async (e: React.FormEvent) => {
     e.preventDefault();
     const code = couponCode.trim().toUpperCase();
-    if (code === "SAVE500" && subtotal >= 3000) {
-      setDiscount(500);
-      setCouponMsg("🎉 Rs. 500 discount applied!");
-    } else if (code === "FREESHIP") {
-      setDiscount(200);
-      setCouponMsg("🎉 Free shipping discount applied!");
+    if (!code) return;
+    setCouponChecking(true);
+    const res = await validateCoupon(code, subtotal);
+    setCouponChecking(false);
+    if (res.valid) {
+      setDiscount(res.discountAmount);
+      setFreeShippingCoupon(res.freeShipping);
+      setCouponMsg(res.message);
     } else {
       setDiscount(0);
-      setCouponMsg("❌ Invalid code or minimum spend requirement not met.");
+      setFreeShippingCoupon(false);
+      setCouponMsg(`❌ ${res.message}`);
     }
   };
 
@@ -207,9 +228,10 @@ export default function CartDrawer({
                 </div>
                 <button
                   type="submit"
-                  className="bg-slate-800 hover:bg-slate-900 text-white text-xs font-semibold px-3 py-1.5 rounded-lg transition"
+                  disabled={couponChecking || !couponCode.trim()}
+                  className="bg-slate-800 hover:bg-slate-900 disabled:opacity-50 text-white text-xs font-semibold px-3 py-1.5 rounded-lg transition"
                 >
-                  Apply
+                  {couponChecking ? "..." : "Apply"}
                 </button>
               </form>
               {couponMsg && (

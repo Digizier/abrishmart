@@ -16,6 +16,12 @@
   .pb-safe {
     padding-bottom: env(safe-area-inset-bottom, 1rem);
   }
+
+  /* Defer offscreen shelf layout & paint on long storefront pages */
+  .shelf-defer {
+    content-visibility: auto;
+    contain-intrinsic-size: 520px;
+  }
 }
 
 @keyframes shimmer {

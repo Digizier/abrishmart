@@ -148,12 +148,15 @@ export default function HomePage() {
         </section>
       ) : (
         <div className="space-y-8 sm:space-y-12">
-          {activeMainCategories.map((cat) => {
+          {activeMainCategories.map((cat, idx) => {
             const prods = (categoryProducts[cat.slug] || []).slice(0, 12);
             if (prods.length === 0) return null;
 
             return (
-              <section key={cat.id || cat.slug} className="max-w-7xl mx-auto px-4 sm:px-6">
+              <section
+                key={cat.id || cat.slug}
+                className={`max-w-7xl mx-auto px-4 sm:px-6 ${idx > 1 ? "shelf-defer" : ""}`}
+              >
                 <div className="flex items-center justify-between mb-3 sm:mb-5 pb-2.5 border-b border-slate-200/70">
                   <div className="flex items-center gap-3">
                     {cat.image_url && (
@@ -163,6 +166,8 @@ export default function HomePage() {
                           alt={cat.name}
                           fill
                           sizes="44px"
+                          loading="lazy"
+                          decoding="async"
                           className="object-cover rounded-lg"
                         />
                       </div>

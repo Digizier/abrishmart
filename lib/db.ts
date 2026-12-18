@@ -879,6 +879,7 @@ export const INITIAL_SETTINGS: SiteSettings = {
   delivery_charge: 200,
   free_shipping_threshold: 2500,
   cod_enabled: true,
+  whatsapp_order_enabled: true,
   jazzcash_title: "Usman Shah",
   jazzcash_number: "03452086160",
   easypaisa_title: "Usman Shah",
@@ -888,6 +889,90 @@ export const INITIAL_SETTINGS: SiteSettings = {
   bank_iban: "PK72MEZN0001020304050607",
   admin_pin: "7e129bc9c65613c98cfb7597f43c5677140c05f84e61ceed714f96b3ced7bf18",
 };
+
+// ==========================================
+// FAST IN-MEMORY + SESSION CACHE (Protects Supabase & Cloudflare Free Limits)
+// ==========================================
+interface CacheEntry<T> {
+  value: T;
+  expiresAt: number;
+}
+
+const memoryCache = new Map<string, CacheEntry<any>>();
+const inFlightCache = new Map<string, Promise<any>>();
+
+function getCachedValue<T>(key: string): T | null {
+  const mem = memoryCache.get(key);
+  if (mem && mem.expiresAt > Date.now()) {
+    return mem.value as T;
+  }
+  if (typeof window !== "undefined") {
+    try {
+      const raw = sessionStorage.getItem(`abm_swr_${key}`);
+      if (raw) {
+        const parsed = JSON.parse(raw) as CacheEntry<T>;
+        if (parsed && parsed.expiresAt > Date.now()) {
+          memoryCache.set(key, parsed);
+          return parsed.value;
+        }
+      }
+    } catch {}
+  }
+  return null;
+}
+
+function setCachedValue<T>(key: string, value: T, ttlMs: number = 90000): void {
+  const entry: CacheEntry<T> = { value, expiresAt: Date.now() + ttlMs };
+  memoryCache.set(key, entry);
+  if (typeof window !== "undefined") {
+    try {
+      sessionStorage.setItem(`abm_swr_${key}`, JSON.stringify(entry));
+    } catch {}
+  }
+}
+
+async function dedupeCached<T>(key: string, ttlMs: number, fetcher: () => Promise<T>): Promise<T> {
+  const cached = getCachedValue<T>(key);
+  if (cached !== null) return cached;
+
+  const existing = inFlightCache.get(key);
+  if (existing) return existing as Promise<T>;
+
+  const promise = fetcher()
+    .then((res) => {
+      setCachedValue(key, res, ttlMs);
+      inFlightCache.delete(key);
+      return res;
+    })
+    .catch((err) => {
+      inFlightCache.delete(key);
+      throw err;
+    });
+
+  inFlightCache.set(key, promise);
+  return promise;
+}
+
+export function clearPublicCaches(prefixes?: string[]): void {
+  const keys = Array.from(memoryCache.keys());
+  for (const k of keys) {
+    if (!prefixes || prefixes.some((p) => k.startsWith(p))) {
+      memoryCache.delete(k);
+    }
+  }
+  if (typeof window !== "undefined") {
+    try {
+      for (let i = sessionStorage.length - 1; i >= 0; i--) {
+        const sk = sessionStorage.key(i);
+        if (!sk || !sk.startsWith("abm_swr_")) continue;
+        const cleanKey = sk.slice("abm_swr_".length);
+        if (!prefixes || prefixes.some((p) => cleanKey.startsWith(p))) {
+          sessionStorage.removeItem(sk);
+        }
+      }
+    } catch {}
+  }
+}
 
 // ==========================================
 // DUAL-TIER STORAGE HELPERS (Zero-Crash Fallback)
@@ -1174,86 +1259,96 @@ export interface CategoryProductCount {
 /**
  * Fetches exact per-category counts across 6,000+ products without downloading full product rows.
  */
-export async function getCategoryProductCounts(): Promise<{
+export async function getCategoryProductCounts(forceRefresh = false): Promise<{
   byCategory: Record<string, CategoryProductCount>;
   totals: { total: number; active: number; inactive: number; featured: number; flash: number; lowStock: number };
 }> {
-  const byCategory: Record<string, CategoryProductCount> = {};
-  const totals = { total: 0, active: 0, inactive: 0, featured: 0, flash: 0, lowStock: 0 };
+  if (!forceRefresh) {
+    const cached = getCachedValue<{
+      byCategory: Record<string, CategoryProductCount>;
+      totals: { total: number; active: number; inactive: number; featured: number; flash: number; lowStock: number };
+    }>("category_counts");
+    if (cached) return cached;
+  }
 
-  try {
-    const { data, error } = await supabase.rpc("get_category_counts");
-    if (!error && Array.isArray(data)) {
-      for (const row of data as any[]) {
-        const c: CategoryProductCount = {
-          category_slug: row.category_slug,
-          total_count: Number(row.total_count) || 0,
-          active_count: Number(row.active_count) || 0,
-          featured_count: Number(row.featured_count) || 0,
-          flash_count: Number(row.flash_count) || 0,
-          low_stock_count: Number(row.low_stock_count) || 0,
-        };
-        byCategory[c.category_slug] = c;
-        totals.total += c.total_count;
-        totals.active += c.active_count;
-        totals.inactive += Math.max(0, c.total_count - c.active_count);
-        totals.featured += c.featured_count;
-        totals.flash += c.flash_count;
-        totals.lowStock += c.low_stock_count;
-      }
-      return { byCategory, totals };
-    }
-  } catch {}
+  return dedupeCached("category_counts", 60000, async () => {
+    const byCategory: Record<string, CategoryProductCount> = {};
+    const totals = { total: 0, active: 0, inactive: 0, featured: 0, flash: 0, lowStock: 0 };
 
-  // Graceful fallback before RPC is installed: page minimal 50-byte metadata rows
-  try {
-    let from = 0;
-    while (true) {
-      const { data, error } = await supabase
-        .from("products")
-        .select("category_slug, is_active, is_featured, is_flash_deal, stock")
-        .range(from, from + 999);
-      if (error || !Array.isArray(data) || data.length === 0) break;
-      for (const row of data as any[]) {
-        const slug = row.category_slug || "uncategorized";
-        if (!byCategory[slug]) {
-          byCategory[slug] = {
-            category_slug: slug,
-            total_count: 0,
-            active_count: 0,
-            featured_count: 0,
-            flash_count: 0,
-            low_stock_count: 0,
+    try {
+      const { data, error } = await supabase.rpc("get_category_counts");
+      if (!error && Array.isArray(data)) {
+        for (const row of data as any[]) {
+          const c: CategoryProductCount = {
+            category_slug: row.category_slug,
+            total_count: Number(row.total_count) || 0,
+            active_count: Number(row.active_count) || 0,
+            featured_count: Number(row.featured_count) || 0,
+            flash_count: Number(row.flash_count) || 0,
+            low_stock_count: Number(row.low_stock_count) || 0,
           };
+          byCategory[c.category_slug] = c;
+          totals.total += c.total_count;
+          totals.active += c.active_count;
+          totals.inactive += Math.max(0, c.total_count - c.active_count);
+          totals.featured += c.featured_count;
+          totals.flash += c.flash_count;
+          totals.lowStock += c.low_stock_count;
         }
-        const entry = byCategory[slug];
-        entry.total_count++;
-        totals.total++;
-        if (row.is_active) {
-          entry.active_count++;
-          totals.active++;
-        } else {
-          totals.inactive++;
-        }
-        if (row.is_featured) {
-          entry.featured_count++;
-          totals.featured++;
-        }
-        if (row.is_flash_deal) {
-          entry.flash_count++;
-          totals.flash++;
-        }
-        if ((row.stock ?? 0) < 10) {
-          entry.low_stock_count++;
-          totals.lowStock++;
-        }
+        return { byCategory, totals };
       }
-      if (data.length < 1000) break;
-      from += 1000;
-    }
-  } catch {}
+    } catch {}
 
-  return { byCategory, totals };
+    // Graceful fallback before RPC is installed: page minimal 50-byte metadata rows
+    try {
+      let from = 0;
+      while (true) {
+        const { data, error } = await supabase
+          .from("products")
+          .select("category_slug, is_active, is_featured, is_flash_deal, stock")
+          .range(from, from + 999);
+        if (error || !Array.isArray(data) || data.length === 0) break;
+        for (const row of data as any[]) {
+          const slug = row.category_slug || "uncategorized";
+          if (!byCategory[slug]) {
+            byCategory[slug] = {
+              category_slug: slug,
+              total_count: 0,
+              active_count: 0,
+              featured_count: 0,
+              flash_count: 0,
+              low_stock_count: 0,
+            };
+          }
+          const entry = byCategory[slug];
+          entry.total_count++;
+          totals.total++;
+          if (row.is_active) {
+            entry.active_count++;
+            totals.active++;
+          } else {
+            totals.inactive++;
+          }
+          if (row.is_featured) {
+            entry.featured_count++;
+            totals.featured++;
+          }
+          if (row.is_flash_deal) {
+            entry.flash_count++;
+            totals.flash++;
+          }
+          if ((row.stock ?? 0) < 10) {
+            entry.low_stock_count++;
+            totals.lowStock++;
+          }
+        }
+        if (data.length < 1000) break;
+        from += 1000;
+      }
+    } catch {}
+
+    return { byCategory, totals };
+  });
 }
 
 /**
@@ -1261,44 +1356,53 @@ export async function getCategoryProductCounts(): Promise<{
  */
 export async function getHomepageShelves(
   categories: Category[],
-  perCategoryLimit: number = 12
+  perCategoryLimit: number = 12,
+  forceRefresh = false
 ): Promise<Record<string, Product[]>> {
-  const grouped: Record<string, Product[]> = {};
+  const cacheKey = `homepage_shelves_${perCategoryLimit}`;
+  if (!forceRefresh) {
+    const cached = getCachedValue<Record<string, Product[]>>(cacheKey);
+    if (cached) return cached;
+  }
 
-  try {
-    const { data, error } = await supabase.rpc("get_homepage_shelves", {
-      per_category_limit: perCategoryLimit,
-    });
-    if (!error && Array.isArray(data)) {
-      for (const raw of data) {
-        const prod = normalizeCardProduct(raw);
-        if (!prod.category_slug) continue;
-        if (!grouped[prod.category_slug]) grouped[prod.category_slug] = [];
-        grouped[prod.category_slug].push(prod);
+  return dedupeCached(cacheKey, 90000, async () => {
+    const grouped: Record<string, Product[]> = {};
+
+    try {
+      const { data, error } = await supabase.rpc("get_homepage_shelves", {
+        per_category_limit: perCategoryLimit,
+      });
+      if (!error && Array.isArray(data)) {
+        for (const raw of data) {
+          const prod = normalizeCardProduct(raw);
+          if (!prod.category_slug) continue;
+          if (!grouped[prod.category_slug]) grouped[prod.category_slug] = [];
+          grouped[prod.category_slug].push(prod);
+        }
+        return grouped;
       }
+    } catch {}
+
+    // Fallback before RPC is applied: fetch top N per main category in parallel using index
+    const mainCats = categories.filter((c) => !c.parent_slug || c.parent_slug === "");
+    try {
+      await Promise.all(
+        mainCats.map(async (cat) => {
+          const res = await getProducts({
+            category: cat.slug,
+            limit: perCategoryLimit,
+            countMode: "none",
+          });
+          if (res.products.length > 0) {
+            grouped[cat.slug] = res.products;
+          }
+        })
+      );
+      return grouped;
+    } catch {
       return grouped;
     }
-  } catch {}
-
-  // Fallback before RPC is applied: fetch top N per main category in parallel using index
-  const mainCats = categories.filter((c) => !c.parent_slug || c.parent_slug === "");
-  try {
-    await Promise.all(
-      mainCats.map(async (cat) => {
-        const res = await getProducts({
-          category: cat.slug,
-          limit: perCategoryLimit,
-          countMode: "none",
-        });
-        if (res.products.length > 0) {
-          grouped[cat.slug] = res.products;
-        }
-      })
-    );
-    return grouped;
-  } catch {
-    return grouped;
-  }
+  });
 }
 
 /**
@@ -1354,60 +1458,100 @@ export async function getProductBySlug(slug: string): Promise<Product | null> {
   const cleanSlug = decodeURIComponent(slug || "").trim();
   if (!cleanSlug) return null;
 
-  try {
-    const { data, error } = await supabase
-      .from("products")
-      .select(PRODUCT_DETAIL_COLUMNS)
-      .eq("slug", cleanSlug)
-      .maybeSingle();
+  const cacheKey = `product_${cleanSlug}`;
+  const cached = getCachedValue<Product>(cacheKey);
+  if (cached) return cached;
 
-    if (!error && data) {
-      return normalizeCardProduct(data);
+  const existing = inFlightCache.get(cacheKey);
+  if (existing) return existing as Promise<Product | null>;
+
+  const promise = (async () => {
+    try {
+      const { data, error } = await supabase
+        .from("products")
+        .select(PRODUCT_DETAIL_COLUMNS)
+        .eq("slug", cleanSlug)
+        .maybeSingle();
+
+      if (!error && data) {
+        const prod = normalizeCardProduct(data);
+        setCachedValue(cacheKey, prod, 120000);
+        return prod;
+      }
+
+      const prods = getStoredProducts();
+      const match = prods.find(
+        (p) =>
+          p.slug === cleanSlug ||
+          p.slug === slug ||
+          String(p.id) === String(cleanSlug) ||
+          (p.sku && p.sku.toLowerCase() === cleanSlug.toLowerCase()) ||
+          (p.hhc_product_id && String(p.hhc_product_id) === String(cleanSlug))
+      );
+      return match || null;
+    } catch {
+      const prods = getStoredProducts();
+      const match = prods.find(
+        (p) =>
+          p.slug === cleanSlug ||
+          p.slug === slug ||
+          String(p.id) === String(cleanSlug) ||
+          (p.sku && p.sku.toLowerCase() === cleanSlug.toLowerCase()) ||
+          (p.hhc_product_id && String(p.hhc_product_id) === String(cleanSlug))
+      );
+      return match || null;
+    } finally {
+      inFlightCache.delete(cacheKey);
     }
+  })();
 
-    const prods = getStoredProducts();
-    const match = prods.find(
-      (p) =>
-        p.slug === cleanSlug ||
-        p.slug === slug ||
-        String(p.id) === String(cleanSlug) ||
-        (p.sku && p.sku.toLowerCase() === cleanSlug.toLowerCase()) ||
-        (p.hhc_product_id && String(p.hhc_product_id) === String(cleanSlug))
-    );
-    return match || null;
-  } catch {
-    const prods = getStoredProducts();
-    const match = prods.find(
-      (p) =>
-        p.slug === cleanSlug ||
-        p.slug === slug ||
-        String(p.id) === String(cleanSlug) ||
-        (p.sku && p.sku.toLowerCase() === cleanSlug.toLowerCase()) ||
-        (p.hhc_product_id && String(p.hhc_product_id) === String(cleanSlug))
-    );
-    return match || null;
-  }
+  inFlightCache.set(cacheKey, promise);
+  return promise;
+}
+
+export function prefetchProductBySlug(slug: string): void {
+  if (!slug || typeof window === "undefined") return;
+  const cleanSlug = decodeURIComponent(slug).trim();
+  if (!cleanSlug || getCachedValue(`product_${cleanSlug}`)) return;
+  getProductBySlug(cleanSlug).catch(() => {});
 }
 
 // ==========================================
 // CATEGORIES DATA LAYER
 // ==========================================
-export async function getCategories(): Promise<Category[]> {
-  try {
-    const { data, error } = await supabase
-      .from("categories")
-      .select("id, name, slug, image_url, parent_slug, level, subcategories, show_on_homepage, sort_order")
-      .order("sort_order", { ascending: true });
+function sortCategoriesBySequence(cats: Category[]): Category[] {
+  return [...cats].sort((a, b) => {
+    const orderA = Number(a.sort_order) > 0 ? Number(a.sort_order) : 9999;
+    const orderB = Number(b.sort_order) > 0 ? Number(b.sort_order) : 9999;
+    if (orderA !== orderB) return orderA - orderB;
+    return (a.name || "").localeCompare(b.name || "");
+  });
+}
 
-    if (!error && data && data.length > 0) {
-      const cats = data as Category[];
-      setStoredCategories(cats);
-      return cats;
-    }
-    return getStoredCategories();
-  } catch {
-    return getStoredCategories();
+export async function getCategories(forceRefresh = false): Promise<Category[]> {
+  if (!forceRefresh) {
+    const cached = getCachedValue<Category[]>("categories");
+    if (cached) return cached;
   }
+
+  return dedupeCached("categories", 120000, async () => {
+    try {
+      const { data, error } = await supabase
+        .from("categories")
+        .select("id, name, slug, image_url, parent_slug, level, subcategories, show_on_homepage, sort_order")
+        .order("sort_order", { ascending: true })
+        .order("name", { ascending: true });
+
+      if (!error && data && data.length > 0) {
+        const cats = sortCategoriesBySequence(data as Category[]);
+        setStoredCategories(cats);
+        return cats;
+      }
+      return sortCategoriesBySequence(getStoredCategories());
+    } catch {
+      return sortCategoriesBySequence(getStoredCategories());
+    }
+  });
 }
 
 // ==========================================
@@ -1583,17 +1727,29 @@ export function setStoredSettings(settings: SiteSettings): void {
   } catch {}
 }
 
-export async function getSiteSettings(): Promise<SiteSettings> {
-  const local = getStoredSettings();
-  try {
-    const { data, error } = await supabase.from("store_settings").select("*").eq("id", 1).maybeSingle();
-    if (!error && data) {
-      const merged = { ...local, ...data };
-      setStoredSettings(merged);
-      return merged as SiteSettings;
-    }
-  } catch {}
-  return local;
+export async function getSiteSettings(forceRefresh = false): Promise<SiteSettings> {
+  if (!forceRefresh) {
+    const cached = getCachedValue<SiteSettings>("site_settings");
+    if (cached) return cached;
+  }
+
+  return dedupeCached("site_settings", 120000, async () => {
+    const local = getStoredSettings();
+    try {
+      const { data, error } = await supabase.from("store_settings").select("*").eq("id", 1).maybeSingle();
+      if (!error && data) {
+        const merged: SiteSettings = {
+          ...local,
+          ...data,
+          whatsapp_order_enabled:
+            data.whatsapp_order_enabled !== undefined ? Boolean(data.whatsapp_order_enabled) : (local.whatsapp_order_enabled ?? true),
+        };
+        setStoredSettings(merged);
+        return merged;
+      }
+    } catch {}
+    return local;
+  });
 }
 
 export const INITIAL_BANNERS: Banner[] = [
@@ -1631,28 +1787,40 @@ export function setStoredBanners(banners: Banner[]): void {
   } catch {}
 }
 
-export async function getBanners(includeInactive = false): Promise<Banner[]> {
-  const localBanners = getStoredBanners();
-  const deleted = getDeletedSet("abm_deleted_banners");
+export async function getBanners(includeInactive = false, forceRefresh = false): Promise<Banner[]> {
+  const cacheKey = includeInactive ? "banners_all" : "banners_active";
+  if (!forceRefresh) {
+    const cached = getCachedValue<Banner[]>(cacheKey);
+    if (cached) return cached;
+  }
 
-  try {
-    let query = supabase
-      .from("banners")
-      .select("id, title, image_url, link_url, is_active, sort_order")
-      .order("sort_order", { ascending: true });
-    if (!includeInactive) {
-      query = query.eq("is_active", true);
-    }
-    const { data, error } = await query;
-    if (!error && Array.isArray(data)) {
-      const remoteBanners = (data as Banner[]).filter((b) => !deleted.has(String(b.id)));
-      setStoredBanners(remoteBanners);
-      return includeInactive ? remoteBanners : remoteBanners.filter((b) => b.is_active);
-    }
-  } catch {}
+  return dedupeCached(cacheKey, 90000, async () => {
+    const localBanners = getStoredBanners();
+    const deleted = getDeletedSet("abm_deleted_banners");
 
-  const filteredLocal = localBanners.filter((b) => !deleted.has(String(b.id)));
-  return includeInactive ? filteredLocal : filteredLocal.filter((b) => b.is_active);
+    try {
+      let query = supabase
+        .from("banners")
+        .select("id, title, image_url, link_url, is_active, sort_order")
+        .order("sort_order", { ascending: true });
+      if (!includeInactive) {
+        query = query.eq("is_active", true);
+      }
+      const { data, error } = await query;
+      if (!error && Array.isArray(data)) {
+        const remoteBanners = (data as Banner[])
+          .filter((b) => !deleted.has(String(b.id)))
+          .sort((a, b) => (Number(a.sort_order) || 999) - (Number(b.sort_order) || 999));
+        if (includeInactive) setStoredBanners(remoteBanners);
+        return includeInactive ? remoteBanners : remoteBanners.filter((b) => b.is_active);
+      }
+    } catch {}
+
+    const filteredLocal = localBanners
+      .filter((b) => !deleted.has(String(b.id)))
+      .sort((a, b) => (Number(a.sort_order) || 999) - (Number(b.sort_order) || 999));
+    return includeInactive ? filteredLocal : filteredLocal.filter((b) => b.is_active);
+  });
 }
 
 export async function adminSaveBanner(banner: Partial<Banner>): Promise<{ success: boolean; banner?: Banner; error?: string }> {
@@ -1661,24 +1829,17 @@ export async function adminSaveBanner(banner: Partial<Banner>): Promise<{ succes
     const id = banner.id || `BAN-${Date.now()}`;
     removeFromDeletedSet("abm_deleted_banners", id);
 
+    const rawUrl = (banner.link_url || "/shop").trim();
     const cleanBanner: Banner = {
       id,
       title: banner.title || "Promotional Banner",
       image_url: banner.image_url || "/images/banners/hero-banner.png",
-      link_url: banner.link_url || "/shop",
+      link_url: rawUrl || "/shop",
       is_active: banner.is_active ?? true,
-      sort_order: banner.sort_order ?? (banners.length + 1),
+      sort_order: Number(banner.sort_order) || (banners.length + 1),
     };
 
-    const idx = banners.findIndex((b) => String(b.id) === String(id));
-    if (idx >= 0) {
-      banners[idx] = { ...banners[idx], ...cleanBanner };
-    } else {
-      banners.push(cleanBanner);
-    }
-    setStoredBanners(banners);
-
-    // Sync to Supabase directly
+    // Sync to Supabase directly first
     const { error } = await supabase.from("banners").upsert([
       {
         id: String(cleanBanner.id),
@@ -1690,6 +1851,15 @@ export async function adminSaveBanner(banner: Partial<Banner>): Promise<{ succes
       },
     ]);
     if (error) return { success: false, error: error.message };
+
+    const idx = banners.findIndex((b) => String(b.id) === String(id));
+    if (idx >= 0) {
+      banners[idx] = { ...banners[idx], ...cleanBanner };
+    } else {
+      banners.push(cleanBanner);
+    }
+    setStoredBanners(banners);
+    clearPublicCaches(["banners_"]);
 
     if (typeof window !== "undefined") {
       window.dispatchEvent(new CustomEvent("kb_banners_updated", { detail: banners }));
@@ -1705,13 +1875,13 @@ export async function adminSaveBanner(banner: Partial<Banner>): Promise<{ succes
 export async function adminDeleteBanner(id: string | number): Promise<{ success: boolean; error?: string }> {
   try {
     const targetId = String(id);
-    addToDeletedSet("abm_deleted_banners", targetId);
-
-    const banners = getStoredBanners().filter((b) => String(b.id) !== targetId);
-    setStoredBanners(banners);
-
     const { error } = await supabase.from("banners").delete().eq("id", targetId);
     if (error) return { success: false, error: error.message };
+
+    addToDeletedSet("abm_deleted_banners", targetId);
+    const banners = getStoredBanners().filter((b) => String(b.id) !== targetId);
+    setStoredBanners(banners);
+    clearPublicCaches(["banners_"]);
 
     if (typeof window !== "undefined") {
       window.dispatchEvent(new CustomEvent("kb_banners_updated", { detail: banners }));
@@ -1777,23 +1947,24 @@ export function setStoredCoupons(coupons: Coupon[]): void {
   } catch {}
 }
 
-export async function getCoupons(): Promise<Coupon[]> {
-  const localList = getStoredCoupons();
-  try {
-    const { data, error } = await supabase.from("coupons").select("*");
-    if (!error && data && data.length > 0) {
-      const remoteCoupons = data as Coupon[];
-      const map = new Map<string, Coupon>();
-      remoteCoupons.forEach((c) => map.set(c.code.toUpperCase(), c));
-      localList.forEach((c) => {
-        if (!map.has(c.code.toUpperCase())) map.set(c.code.toUpperCase(), c);
-      });
-      const combined = Array.from(map.values());
-      setStoredCoupons(combined);
-      return combined;
-    }
-  } catch {}
-  return localList;
+export async function getCoupons(forceRefresh = false): Promise<Coupon[]> {
+  if (!forceRefresh) {
+    const cached = getCachedValue<Coupon[]>("coupons");
+    if (cached) return cached;
+  }
+
+  return dedupeCached("coupons", 60000, async () => {
+    const localList = getStoredCoupons();
+    try {
+      const { data, error } = await supabase.from("coupons").select("*").order("created_at", { ascending: false });
+      if (!error && data && data.length > 0) {
+        const remoteCoupons = data as Coupon[];
+        setStoredCoupons(remoteCoupons);
+        return remoteCoupons;
+      }
+    } catch {}
+    return localList;
+  });
 }
 
 export async function adminSaveCoupon(coupon: Partial<Coupon>): Promise<{ success: boolean; coupon?: Coupon; error?: string }> {
@@ -1810,10 +1981,23 @@ export async function adminSaveCoupon(coupon: Partial<Coupon>): Promise<{ succes
       discount_type: coupon.discount_type || "fixed",
       discount_value: Number(coupon.discount_value) || 0,
       min_spend: Number(coupon.min_spend) || 0,
+      max_spend: Number(coupon.max_spend) || 0,
+      max_discount: Number(coupon.max_discount) || 0,
       free_shipping: Boolean(coupon.free_shipping),
       is_active: coupon.is_active ?? true,
       created_at: coupon.created_at || new Date().toISOString(),
     };
+
+    const { error } = await supabase.from("coupons").upsert([cleanCoupon]);
+    if (error) {
+      if (error.message.includes("max_spend") || error.message.includes("max_discount")) {
+        return {
+          success: false,
+          error: "Run supabase-migrate-v2.sql in Supabase SQL Editor first to add max_spend & max_discount columns.",
+        };
+      }
+      return { success: false, error: error.message };
+    }
 
     const idx = coupons.findIndex((c) => String(c.id) === String(id) || c.code.toUpperCase() === code);
     if (idx >= 0) {
@@ -1822,9 +2006,7 @@ export async function adminSaveCoupon(coupon: Partial<Coupon>): Promise<{ succes
       coupons.unshift(cleanCoupon);
     }
     setStoredCoupons(coupons);
-
-    const { error } = await supabase.from("coupons").upsert([cleanCoupon]);
-    if (error) return { success: false, error: error.message };
+    clearPublicCaches(["coupons"]);
 
     return { success: true, coupon: cleanCoupon };
   } catch (err: unknown) {
@@ -1835,11 +2017,12 @@ export async function adminSaveCoupon(coupon: Partial<Coupon>): Promise<{ succes
 
 export async function adminDeleteCoupon(id: string | number): Promise<{ success: boolean; error?: string }> {
   try {
-    const coupons = getStoredCoupons().filter((c) => String(c.id) !== String(id));
-    setStoredCoupons(coupons);
-
     const { error } = await supabase.from("coupons").delete().eq("id", id);
     if (error) return { success: false, error: error.message };
+
+    const coupons = getStoredCoupons().filter((c) => String(c.id) !== String(id));
+    setStoredCoupons(coupons);
+    clearPublicCaches(["coupons"]);
 
     return { success: true };
   } catch (err: unknown) {
@@ -1877,9 +2060,22 @@ export async function validateCoupon(
     };
   }
 
+  if (found.max_spend && found.max_spend > 0 && subtotal > found.max_spend) {
+    return {
+      valid: false,
+      message: `Coupon "${cleanCode}" is only valid for orders up to Rs. ${found.max_spend.toLocaleString()}.`,
+      discountAmount: 0,
+      freeShipping: false,
+    };
+  }
+
   let discountAmount = 0;
   if (found.discount_type === "percentage") {
     discountAmount = Math.round((subtotal * found.discount_value) / 100);
+    if (found.max_discount && found.max_discount > 0) {
+      discountAmount = Math.min(discountAmount, found.max_discount);
+    }
+    discountAmount = Math.min(discountAmount, subtotal);
   } else {
     discountAmount = Math.min(found.discount_value, subtotal);
   }
@@ -1943,6 +2139,7 @@ export async function adminSaveProduct(product: Partial<Product>): Promise<{ suc
       return { success: false, error: error.message };
     }
 
+    clearPublicCaches(["category_counts", "homepage_shelves", `product_${dbRow.slug}`]);
     if (typeof window !== "undefined") {
       window.dispatchEvent(new CustomEvent("kb_products_updated"));
     }
@@ -2003,8 +2200,11 @@ export async function adminBatchSaveProducts(
     }
   }
 
-  if (imported > 0 && typeof window !== "undefined") {
-    window.dispatchEvent(new CustomEvent("kb_products_updated"));
+  if (imported > 0) {
+    clearPublicCaches(["category_counts", "homepage_shelves"]);
+    if (typeof window !== "undefined") {
+      window.dispatchEvent(new CustomEvent("kb_products_updated"));
+    }
   }
 
   return {
@@ -2043,8 +2243,11 @@ export async function adminUpdateProductsStockAndCost(
     );
   }
 
-  if (updated > 0 && typeof window !== "undefined") {
-    window.dispatchEvent(new CustomEvent("kb_products_updated"));
+  if (updated > 0) {
+    clearPublicCaches(["homepage_shelves", "category_counts", "product_"]);
+    if (typeof window !== "undefined") {
+      window.dispatchEvent(new CustomEvent("kb_products_updated"));
+    }
   }
   return { updated, failed };
 }
@@ -2060,6 +2263,7 @@ export async function adminDeleteProduct(id: string | number): Promise<{ success
       if (slugErr) return { success: false, error: slugErr.message };
     }
 
+    clearPublicCaches(["category_counts", "homepage_shelves", "product_"]);
     if (typeof window !== "undefined") {
       window.dispatchEvent(new CustomEvent("kb_products_updated"));
     }
@@ -2085,6 +2289,7 @@ export async function adminDeleteAllProducts(productIds?: (string | number)[]): 
       if (error) return { success: false, error: error.message };
     }
 
+    clearPublicCaches(["category_counts", "homepage_shelves", "product_"]);
     if (typeof window !== "undefined") {
       window.dispatchEvent(new CustomEvent("kb_products_updated"));
     }
@@ -2097,41 +2302,53 @@ export async function adminDeleteAllProducts(productIds?: (string | number)[]): 
 
 export async function adminSaveCategory(category: Partial<Category>): Promise<{ success: boolean; error?: string }> {
   try {
+    const existingCats = await getCategories(true);
+    const targetId = String(category.id || `CAT-${Date.now()}`);
+    const targetSlug = category.slug || `cat-${Date.now()}`;
+
+    const desiredSeq = Math.max(1, Number(category.sort_order) || existingCats.length + 1);
+
     const newCat: Category = {
-      id: category.id || `CAT-${Date.now()}`,
+      id: targetId,
       name: category.name || "New Category",
-      slug: category.slug || `cat-${Date.now()}`,
+      slug: targetSlug,
       image_url: category.image_url || "/images/categories/kitchen.webp",
       parent_slug: category.parent_slug || null,
       level: category.level || 1,
       subcategories: category.subcategories || [],
       show_on_homepage: category.show_on_homepage ?? true,
-      sort_order: category.sort_order || 0,
-      created_at: new Date().toISOString(),
+      sort_order: desiredSeq,
+      created_at: category.created_at || new Date().toISOString(),
     };
 
-    const { error } = await supabase.from("categories").upsert(
-      {
-        id: String(newCat.id),
-        name: newCat.name,
-        slug: newCat.slug,
-        image_url: newCat.image_url,
-        parent_slug: newCat.parent_slug,
-        level: newCat.level || 1,
-        subcategories: newCat.subcategories || [],
-        show_on_homepage: newCat.show_on_homepage,
-        sort_order: newCat.sort_order,
-      },
-      { onConflict: "slug" }
+    // Re-sequence all categories cleanly 1, 2, 3, 4, 5, 6... without duplicate numbers
+    const withoutTarget = existingCats.filter(
+      (c) => String(c.id) !== String(newCat.id) && c.slug !== newCat.slug
     );
+    const insertAt = Math.min(Math.max(0, desiredSeq - 1), withoutTarget.length);
+    const reordered = [...withoutTarget];
+    reordered.splice(insertAt, 0, newCat);
+
+    const normalizedRows = reordered.map((cat, idx) => ({
+      id: String(cat.id),
+      name: cat.name,
+      slug: cat.slug,
+      image_url: cat.image_url || "/images/categories/kitchen.webp",
+      parent_slug: cat.parent_slug || null,
+      level: cat.level || 1,
+      subcategories: cat.subcategories || [],
+      show_on_homepage: cat.show_on_homepage ?? true,
+      sort_order: idx + 1,
+    }));
+
+    const { error } = await supabase
+      .from("categories")
+      .upsert(normalizedRows, { onConflict: "slug" });
 
     if (error) return { success: false, error: error.message };
 
-    const cats = getStoredCategories();
-    const idx = cats.findIndex((c) => String(c.id) === String(newCat.id) || c.slug === newCat.slug);
-    if (idx >= 0) cats[idx] = { ...cats[idx], ...newCat };
-    else cats.push(newCat);
-    setStoredCategories(cats);
+    setStoredCategories(normalizedRows as Category[]);
+    clearPublicCaches(["categories", "homepage_shelves"]);
 
     if (typeof window !== "undefined") {
       window.dispatchEvent(new CustomEvent("kb_categories_updated"));
@@ -2143,6 +2360,38 @@ export async function adminSaveCategory(category: Partial<Category>): Promise<{ 
   }
 }
 
+export async function adminReorderCategories(
+  orderedCategories: Category[]
+): Promise<{ success: boolean; error?: string }> {
+  try {
+    const rows = orderedCategories.map((cat, idx) => ({
+      id: String(cat.id),
+      name: cat.name,
+      slug: cat.slug,
+      image_url: cat.image_url || "/images/categories/kitchen.webp",
+      parent_slug: cat.parent_slug || null,
+      level: cat.level || 1,
+      subcategories: cat.subcategories || [],
+      show_on_homepage: cat.show_on_homepage ?? true,
+      sort_order: idx + 1,
+    }));
+
+    const { error } = await supabase.from("categories").upsert(rows, { onConflict: "slug" });
+    if (error) return { success: false, error: error.message };
+
+    setStoredCategories(rows as Category[]);
+    clearPublicCaches(["categories", "homepage_shelves"]);
+
+    if (typeof window !== "undefined") {
+      window.dispatchEvent(new CustomEvent("kb_categories_updated"));
+    }
+    return { success: true };
+  } catch (err: unknown) {
+    const msg = err instanceof Error ? err.message : "Reorder failed";
+    return { success: false, error: msg };
+  }
+}
+
 export async function adminDeleteCategory(id: string | number): Promise<{ success: boolean; error?: string }> {
   try {
     const { error } = await supabase.from("categories").delete().or(`id.eq.${id},slug.eq.${id}`);
@@ -2150,6 +2399,7 @@ export async function adminDeleteCategory(id: string | number): Promise<{ succes
 
     const cats = getStoredCategories().filter((c) => String(c.id) !== String(id) && c.slug !== String(id));
     setStoredCategories(cats);
+    clearPublicCaches(["categories", "homepage_shelves"]);
 
     if (typeof window !== "undefined") {
       window.dispatchEvent(new CustomEvent("kb_categories_updated"));
@@ -2191,6 +2441,7 @@ export async function adminAddSubcategory(
 
     parentCat.subcategories = updatedSubs;
     setStoredCategories(cats);
+    clearPublicCaches(["categories"]);
     if (typeof window !== "undefined") {
       window.dispatchEvent(new CustomEvent("kb_categories_updated"));
     }
@@ -2232,6 +2483,7 @@ export async function adminAddChildSubcategory(
 
     parentCat.subcategories = updatedSubs;
     setStoredCategories(cats);
+    clearPublicCaches(["categories"]);
     if (typeof window !== "undefined") {
       window.dispatchEvent(new CustomEvent("kb_categories_updated"));
     }
@@ -2261,6 +2513,7 @@ export async function adminDeleteSubcategory(
 
     parentCat.subcategories = updatedSubs;
     setStoredCategories(cats);
+    clearPublicCaches(["categories"]);
     if (typeof window !== "undefined") {
       window.dispatchEvent(new CustomEvent("kb_categories_updated"));
     }
@@ -2381,15 +2634,29 @@ export async function adminSaveSettings(settings: Partial<SiteSettings>): Promis
       ...settings,
       delivery_charge: settings.delivery_charge !== undefined ? Number(settings.delivery_charge) : current.delivery_charge,
       free_shipping_threshold: settings.free_shipping_threshold !== undefined ? Number(settings.free_shipping_threshold) : current.free_shipping_threshold,
+      whatsapp_order_enabled:
+        settings.whatsapp_order_enabled !== undefined
+          ? Boolean(settings.whatsapp_order_enabled)
+          : (current.whatsapp_order_enabled ?? true),
     };
-    setStoredSettings(updated);
 
     const { error } = await supabase.from("store_settings").upsert({
       id: 1,
       ...updated,
       updated_at: new Date().toISOString()
     });
-    if (error) return { success: false, error: error.message };
+    if (error) {
+      if (error.message.includes("whatsapp_order_enabled")) {
+        return {
+          success: false,
+          error: "Run supabase-migrate-v2.sql in Supabase SQL Editor first to add whatsapp_order_enabled column.",
+        };
+      }
+      return { success: false, error: error.message };
+    }
+
+    setStoredSettings(updated);
+    clearPublicCaches(["site_settings"]);
 
     if (typeof window !== "undefined") {
       window.dispatchEvent(new CustomEvent("kb_settings_updated", { detail: updated }));

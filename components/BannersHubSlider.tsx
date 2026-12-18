@@ -10,8 +10,30 @@ interface BannersHubSliderProps {
   banners: Banner[];
 }
 
+export function resolveBannerTarget(rawUrl?: string): { href: string; isExternal: boolean } {
+  const trimmed = (rawUrl || "").trim();
+  if (!trimmed) return { href: "/shop", isExternal: false };
+  if (/^https?:\/\//i.test(trimmed)) {
+    return { href: trimmed, isExternal: true };
+  }
+  if (trimmed.startsWith("/")) {
+    return { href: trimmed, isExternal: false };
+  }
+  // If admin typed a domain like "daraz.pk" or "www.example.com/offer", treat as external HTTPS URL
+  if (/^[a-z0-9.-]+\.[a-z]{2,}(\/.*)?$/i.test(trimmed)) {
+    return { href: `https://${trimmed}`, isExternal: true };
+  }
+  return { href: `/${trimmed}`, isExternal: false };
+}
+
 export default function BannersHubSlider({ banners }: BannersHubSliderProps) {
   const [currentIndex, setCurrentIndex] = useState(0);
+
+  useEffect(() => {
+    if (currentIndex >= banners.length && banners.length > 0) {
+      setCurrentIndex(0);
+    }
+  }, [banners.length, currentIndex]);
 
   // Auto-slide every 5 seconds
   useEffect(() => {
@@ -26,10 +48,31 @@ export default function BannersHubSlider({ banners }: BannersHubSliderProps) {
 
   return (
     <div className="relative w-full overflow-hidden bg-slate-900 group">
-      {/* Aspect Ratio Container (Ultra responsive 2048x768 = ~2.66:1 desktop, 16:9 mobile) */}
+      {/* Aspect Ratio Container (Ultra responsive 2048x768 = ~2.66:1 desktop, ~21:9 mobile) */}
       <div className="relative w-full aspect-[21/9] sm:aspect-[2.66/1]">
         {banners.map((banner, index) => {
           const isActive = index === currentIndex;
+          const { href, isExternal } = resolveBannerTarget(banner.link_url);
+          const imgContent = (
+            <Image
+              src={banner.image_url || "/images/banners/hero-banner.png"}
+              alt={banner.title || "Abrish Mart Promotional Banner"}
+              fill
+              priority={index === 0}
+              loading={index === 0 ? "eager" : "lazy"}
+              decoding="async"
+              sizes="100vw"
+              className="object-cover object-center"
+              unoptimized
+              onError={(e) => {
+                const target = e.currentTarget as HTMLImageElement;
+                if (target && !target.src.includes("/images/banners/hero-banner.png")) {
+                  target.src = "/images/banners/hero-banner.png";
+                }
+              }}
+            />
+          );
+
           return (
             <div
               key={banner.id}
@@ -37,17 +80,20 @@ export default function BannersHubSlider({ banners }: BannersHubSliderProps) {
                 isActive ? "opacity-100 z-10" : "opacity-0 z-0 pointer-events-none"
               }`}
             >
-              <Link href={banner.link_url || "/shop"} className="block relative w-full h-full">
-                <Image
-                  src={banner.image_url}
-                  alt={banner.title || "Abrish Mart Promotional Banner"}
-                  fill
-                  priority={index === 0}
-                  sizes="100vw"
-                  className="object-cover object-center"
-                  unoptimized
-                />
-              </Link>
+              {isExternal ? (
+                <a
+                  href={href}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="block relative w-full h-full"
+                >
+                  {imgContent}
+                </a>
+              ) : (
+                <Link href={href} className="block relative w-full h-full">
+                  {imgContent}
+                </Link>
+              )}
             </div>
           );
         })}

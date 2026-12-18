@@ -6,11 +6,12 @@ import { supabase } from "./supabase";
  */
 export async function compressAndUploadImage(
   file: File,
-  bucketName: string = "abrishmart-media"
+  bucketName: string = "abrishmart-media",
+  maxDimension: number = 1200
 ): Promise<{ url: string; error?: string }> {
   try {
     // 1. In-browser client-side WebP compression via HTML5 Canvas
-    const compressedBlob = await compressImageToWebP(file, 1200, 0.82);
+    const compressedBlob = await compressImageToWebP(file, maxDimension, 0.82);
 
     // 2. Generate clean, sanitized file key
     const timestamp = Date.now();
@@ -26,13 +27,15 @@ export async function compressAndUploadImage(
       .upload(storagePath, compressedBlob, {
         contentType: "image/webp",
         upsert: true,
+        cacheControl: "31536000",
       });
 
     if (uploadError) {
       console.warn("Supabase Storage bucket upload error:", uploadError.message);
-      // Fallback: create an object URL for local preview session
-      const objectUrl = URL.createObjectURL(compressedBlob);
-      return { url: objectUrl };
+      return {
+        url: "",
+        error: `Storage upload failed (${uploadError.message}). Ensure bucket "${bucketName}" exists and allows public uploads.`,
+      };
     }
 
     // 4. Retrieve clean public URL
